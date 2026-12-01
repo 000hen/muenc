@@ -170,7 +170,7 @@ where
                     decryptor
                         .lock()
                         .expect("decryptor lock")
-                        .update(&mut buffer[..block.length])?;
+                        .update_in_place(&mut buffer[..block.length])?;
                     Ok(block.length)
                 },
                 |count| progress.advance(count),
@@ -178,10 +178,9 @@ where
             if tag.len() != tag_size {
                 return Err(missing_tag());
             }
-            decryptor
-                .into_inner()
-                .expect("decryptor lock")
-                .finalize(&tag)?;
+            let mut decryptor = decryptor.into_inner().expect("decryptor lock");
+            decryptor.set_authentication_tag(&tag)?;
+            decryptor.finalize(&mut [])?;
         }
     }
     output.commit()?;

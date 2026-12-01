@@ -14,6 +14,7 @@ pub struct EncryptionSession {
     pub header: Vec<u8>,
     pub cipher: ChunkCipher,
     pub chunk_size: usize,
+    pub block_size: usize,
     pub tag_size: usize,
 }
 
@@ -31,22 +32,24 @@ impl EncryptionSession {
         let mut nonce = [0_u8; NONCE_SIZE];
         rand::rand_bytes(&mut nonce)
             .map_err(|error| AppError::crypto("generating the encryption nonce", error))?;
-        let header = file_format::encode_versioned_header(
+        let header = file_format::encode_chunked_header(
             details,
             &encapsulation.key_material,
             &nonce,
             TAG_SIZE,
             CHUNK_SIZE,
         );
+        let cipher = cipher.openssl_cipher();
         Ok(Self {
             cipher: ChunkCipher::new(
-                cipher.openssl_cipher(),
+                cipher,
                 encapsulation.data_key,
                 nonce.to_vec(),
                 header.clone(),
             ),
             header,
             chunk_size: CHUNK_SIZE,
+            block_size: cipher.block_size(),
             tag_size: TAG_SIZE,
         })
     }
@@ -64,6 +67,7 @@ pub enum Decryptor {
 
 pub struct DecryptionSession {
     pub decryptor: Decryptor,
+    pub block_size: usize,
     pub tag_size: usize,
     pub header_size: usize,
 }
@@ -76,12 +80,12 @@ impl DecryptionSession {
         private_key_pem: &[u8],
         passphrase: Option<&[u8]>,
     ) -> Result<Self> {
-        let header = header.versioned(NONCE_SIZE, TAG_SIZE)?;
+        let (header, chunk_size) = header.versioned(NONCE_SIZE, TAG_SIZE)?;
         let data_key =
             key_establishment.decapsulate(private_key_pem, passphrase, &header.key_material)?;
         let cipher = cipher.openssl_cipher();
         let header_size = header.authenticated_bytes.len();
-        let decryptor = match header.chunk_size {
+        let decryptor = match chunk_size {
             Some(chunk_size) => Decryptor::Chunked {
                 cipher: ChunkCipher::new(
                     cipher,
@@ -99,6 +103,7 @@ impl DecryptionSession {
         };
         Ok(Self {
             decryptor,
+            block_size: cipher.block_size(),
             tag_size: header.tag_size,
             header_size,
         })

@@ -1,6 +1,6 @@
 use std::io::Read;
 
-use openssl::{cipher::Cipher, pkey::Id, rsa::Padding};
+use openssl::{pkey::Id, rsa::Padding, symm::Cipher};
 
 use crate::{
     AppError, Result,
@@ -37,12 +37,10 @@ pub(crate) fn prepare_decryption(
     if data_key.len() != DATA_KEY_SIZE {
         return Err(AppError::AuthenticationFailed);
     }
+    let cipher = Cipher::aes_256_gcm();
     Ok(DecryptionSession {
-        decryptor: Decryptor::Stream(StreamDecryptor::new(
-            Cipher::aes_256_gcm(),
-            &data_key,
-            &nonce,
-        )?),
+        decryptor: Decryptor::Stream(StreamDecryptor::new(cipher, &data_key, &nonce)?),
+        block_size: cipher.block_size(),
         tag_size: LEGACY_TAG_SIZE,
         header_size: LEGACY_MAGIC.len() + key_material.len() + nonce.len(),
     })
