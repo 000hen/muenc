@@ -52,7 +52,8 @@ pub struct TransactionalOutput {
 impl TransactionalOutput {
     /// Creates an output whose temporary file is private from the moment it is opened.
     pub fn new(destination: &Path) -> Result<Self> {
-        let (parent, stem) = if is_stdio(destination) {
+        let to_stdout = is_stdio(destination);
+        let (parent, stem) = if to_stdout {
             (std::env::temp_dir(), "muenc-stdout")
         } else {
             (
@@ -77,6 +78,14 @@ impl TransactionalOutput {
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
+            }
+            // The stdout spool is deleted right after it is copied, so let Windows keep it in
+            // the cache instead of eagerly writing it back.
+            #[cfg(windows)]
+            if to_stdout {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+                options.attributes(FILE_ATTRIBUTE_TEMPORARY);
             }
 
             match options.open(&temporary_path) {
@@ -110,16 +119,21 @@ impl TransactionalOutput {
     }
 
     pub fn commit(mut self) -> Result<()> {
+        let to_stdout = is_stdio(&self.destination);
         if let Some(mut writer) = self.writer.take() {
             writer.flush().map_err(|error| {
                 AppError::io("flush the output file", &self.temporary_path, error)
             })?;
-            writer.get_ref().sync_all().map_err(|error| {
-                AppError::io("synchronize the output file", &self.temporary_path, error)
-            })?;
+            // Durability only matters for a file published by rename; the stdout spool is
+            // read back from the cache and removed.
+            if !to_stdout {
+                writer.get_ref().sync_all().map_err(|error| {
+                    AppError::io("synchronize the output file", &self.temporary_path, error)
+                })?;
+            }
         }
 
-        if is_stdio(&self.destination) {
+        if to_stdout {
             let file = File::open(&self.temporary_path).map_err(|error| {
                 AppError::io("reopen authenticated output", &self.temporary_path, error)
             })?;
