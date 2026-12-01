@@ -13,7 +13,6 @@ use super::{
 pub struct EncryptionSession {
     pub header: Vec<u8>,
     pub encryptor: StreamEncryptor,
-    pub block_size: usize,
     pub tag_size: usize,
 }
 
@@ -43,7 +42,6 @@ impl EncryptionSession {
         Ok(Self {
             header,
             encryptor,
-            block_size: cipher.block_size(),
             tag_size: TAG_SIZE,
         })
     }
@@ -51,7 +49,6 @@ impl EncryptionSession {
 
 pub struct DecryptionSession {
     pub decryptor: StreamDecryptor,
-    pub block_size: usize,
     pub tag_size: usize,
     pub header_size: usize,
 }
@@ -72,7 +69,6 @@ impl DecryptionSession {
         decryptor.authenticate_header(&header.authenticated_bytes)?;
         Ok(Self {
             decryptor,
-            block_size: cipher.block_size(),
             tag_size: header.tag_size,
             header_size: header.authenticated_bytes.len(),
         })

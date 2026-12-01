@@ -7,7 +7,7 @@ mod session;
 
 use std::io::Read;
 
-use openssl::symm::Cipher;
+use openssl::cipher::CipherRef;
 
 use crate::{Result, file_format::FileHeader};
 
@@ -61,7 +61,7 @@ pub trait DataCipher {
     /// Header `data_cipher` ID.
     fn id(&self) -> u16;
     fn name(&self) -> &'static str;
-    fn openssl_cipher(&self) -> Cipher;
+    fn openssl_cipher(&self) -> &'static CipherRef;
 }
 
 /// How to read a file, selected from its header before any private-key operation.

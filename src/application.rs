@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -11,10 +11,10 @@ use crate::{
     },
     file_format,
     io::{TransactionalOutput, open_input},
+    pipeline::{self, Sink, Source},
     progress::Progress,
 };
 
-const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 const DEFAULT_KEY_DIRECTORY: &str = ".muenc";
 const PRIVATE_KEY_FILE: &str = "private_key.pem";
 const PUBLIC_KEY_FILE: &str = "public_key.pem";
@@ -77,27 +77,27 @@ pub fn encrypt(
     let mut input = open_input(input_path)?;
     let mut output = TransactionalOutput::new(output_path)?;
     write_output(&mut output, &session.header, output_path)?;
-    let mut input_buffer = vec![0_u8; STREAM_BUFFER_SIZE];
-    let mut output_buffer = vec![0_u8; STREAM_BUFFER_SIZE + session.block_size];
     let mut progress = Progress::new("Encrypting", input.size);
+    pipeline::run(
+        Source {
+            reader: &mut input.reader,
+            path: input_path,
+            action: "read the input file",
+        },
+        Sink {
+            writer: &mut output,
+            path: output_path,
+        },
+        0,
+        |chunk| {
+            encryptor.update(chunk)?;
+            progress.advance(chunk.len());
+            Ok(())
+        },
+    )?;
 
-    loop {
-        let count = input
-            .reader
-            .read(&mut input_buffer)
-            .map_err(|error| AppError::io("read the input file", input_path, error))?;
-        if count == 0 {
-            break;
-        }
-        let encrypted = encryptor.update(&input_buffer[..count], &mut output_buffer)?;
-        write_output(&mut output, &output_buffer[..encrypted], output_path)?;
-        progress.advance(count);
-    }
-
-    let final_count = encryptor.finalize(&mut output_buffer)?;
-    write_output(&mut output, &output_buffer[..final_count], output_path)?;
     let mut tag = vec![0_u8; session.tag_size];
-    encryptor.authentication_tag(&mut tag)?;
+    encryptor.finalize(&mut tag)?;
     write_output(&mut output, &tag, output_path)?;
     output.commit()?;
     progress.finish();
@@ -136,43 +136,31 @@ where
         .size
         .map(|file_size| file_size.saturating_sub((header_size + tag_size) as u64));
     let mut output = TransactionalOutput::new(output_path)?;
-    let mut input_buffer = vec![0_u8; STREAM_BUFFER_SIZE];
-    let mut pending = Vec::with_capacity(STREAM_BUFFER_SIZE + tag_size);
-    let mut output_buffer = vec![0_u8; STREAM_BUFFER_SIZE + session.block_size];
     let mut progress = Progress::new("Decrypting", ciphertext_size);
+    let tag = pipeline::run(
+        Source {
+            reader: &mut input.reader,
+            path: input_path,
+            action: "read the encrypted file",
+        },
+        Sink {
+            writer: &mut output,
+            path: output_path,
+        },
+        tag_size,
+        |chunk| {
+            decryptor.update(chunk)?;
+            progress.advance(chunk.len());
+            Ok(())
+        },
+    )?;
 
-    loop {
-        let count = input
-            .reader
-            .read(&mut input_buffer)
-            .map_err(|error| AppError::io("read the encrypted file", input_path, error))?;
-        if count == 0 {
-            break;
-        }
-        pending.extend_from_slice(&input_buffer[..count]);
-        let ciphertext_count = pending.len().saturating_sub(tag_size);
-        if ciphertext_count == 0 {
-            continue;
-        }
-
-        let decrypted = decryptor.update(
-            &pending[..ciphertext_count],
-            &mut output_buffer[..ciphertext_count + session.block_size],
-        )?;
-        write_output(&mut output, &output_buffer[..decrypted], output_path)?;
-        progress.advance(ciphertext_count);
-        pending.copy_within(ciphertext_count.., 0);
-        pending.truncate(tag_size);
-    }
-
-    if pending.len() != tag_size {
+    if tag.len() != tag_size {
         return Err(AppError::InvalidFormat(
             "missing or incomplete authentication tag".into(),
         ));
     }
-    decryptor.set_authentication_tag(&pending)?;
-    let final_count = decryptor.finalize(&mut output_buffer)?;
-    write_output(&mut output, &output_buffer[..final_count], output_path)?;
+    decryptor.finalize(&tag)?;
     output.commit()?;
     progress.finish();
     Ok(())

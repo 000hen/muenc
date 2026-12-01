@@ -16,14 +16,14 @@ pub fn is_stdio(path: &Path) -> bool {
 }
 
 pub struct Input {
-    pub reader: BufReader<Box<dyn Read>>,
+    pub reader: BufReader<Box<dyn Read + Send>>,
     pub size: Option<u64>,
 }
 
 pub fn open_input(path: &Path) -> Result<Input> {
     if is_stdio(path) {
         return Ok(Input {
-            reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(io::stdin())),
+            reader: BufReader::new(Box::new(io::stdin())),
             size: None,
         });
     }
@@ -35,7 +35,7 @@ pub fn open_input(path: &Path) -> Result<Input> {
         .map_err(|error| AppError::io("read input-file metadata", path, error))?
         .len();
     Ok(Input {
-        reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(file)),
+        reader: BufReader::new(Box::new(file)),
         size: Some(size),
     })
 }
@@ -84,7 +84,7 @@ impl TransactionalOutput {
                     return Ok(Self {
                         destination: destination.to_path_buf(),
                         temporary_path,
-                        writer: Some(BufWriter::with_capacity(BUFFER_SIZE, file)),
+                        writer: Some(BufWriter::new(file)),
                         committed: false,
                     });
                 }
