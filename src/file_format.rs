@@ -4,7 +4,8 @@ use crate::{AppError, Result, crypto::AlgorithmDetails};
 
 pub const PREAMBLE_SIZE: usize = 13;
 pub const LEGACY_VERSION: u16 = 0;
-pub const CURRENT_VERSION: u16 = 1;
+pub const VERSION_1: u16 = 1;
+pub const CURRENT_VERSION: u16 = 2;
 pub const MAGIC_PREFIX: &[u8; 11] = b"\0\0\0\0MUENC\0\0";
 pub const LEGACY_MAGIC: &[u8; PREAMBLE_SIZE] = b"\0\0\0\0MUENC\0\0\0\0";
 
@@ -15,26 +16,39 @@ const VERSIONED_METADATA_SIZE: usize = 12;
 const MAX_KEY_MATERIAL_SIZE: usize = 16 * 1024 * 1024;
 const MAX_NONCE_SIZE: usize = 64;
 const MAX_TAG_SIZE: usize = 64;
+const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 
 /// Parsed framing before any method-specific private-key operation.
 pub enum FileHeader {
     Legacy,
     Version1(VersionedHeader),
+    Version2 {
+        header: VersionedHeader,
+        chunk_size: usize,
+    },
 }
 
 impl FileHeader {
-    pub(crate) fn versioned(self, nonce_size: usize, tag_size: usize) -> Result<VersionedHeader> {
-        let Self::Version1(header) = self else {
-            return Err(AppError::InvalidFormat(
-                "method requires a version-1 header".into(),
-            ));
+    pub(crate) fn versioned(
+        self,
+        nonce_size: usize,
+        tag_size: usize,
+    ) -> Result<(VersionedHeader, Option<usize>)> {
+        let (header, chunk_size) = match self {
+            Self::Legacy => {
+                return Err(AppError::InvalidFormat(
+                    "method requires a versioned header".into(),
+                ));
+            }
+            Self::Version1(header) => (header, None),
+            Self::Version2 { header, chunk_size } => (header, Some(chunk_size)),
         };
         if header.nonce.len() != nonce_size || header.tag_size != tag_size {
             return Err(AppError::InvalidFormat(format!(
                 "method requires a {nonce_size}-byte nonce and {tag_size}-byte authentication tag"
             )));
         }
-        Ok(header)
+        Ok((header, chunk_size))
     }
 }
 
@@ -64,15 +78,54 @@ pub fn read_header(reader: &mut dyn Read) -> Result<FileHeader> {
     let version = u16::from_be_bytes([bytes[MAGIC_PREFIX.len()], bytes[MAGIC_PREFIX.len() + 1]]);
     match version {
         LEGACY_VERSION => Ok(FileHeader::Legacy),
-        CURRENT_VERSION => Ok(FileHeader::Version1(read_versioned_header(reader)?)),
+        VERSION_1 => Ok(FileHeader::Version1(read_versioned_header(
+            reader, version,
+        )?)),
+        CURRENT_VERSION => {
+            let mut header = read_versioned_header(reader, version)?;
+            let mut bytes = [0_u8; 4];
+            read_format_exact(reader, &mut bytes, "missing or incomplete chunk size")?;
+            let chunk_size = u32::from_be_bytes(bytes) as usize;
+            if chunk_size == 0 || chunk_size > MAX_CHUNK_SIZE {
+                return Err(AppError::InvalidFormat(format!(
+                    "invalid chunk size {chunk_size}"
+                )));
+            }
+            header.authenticated_bytes.extend_from_slice(&bytes);
+            Ok(FileHeader::Version2 { header, chunk_size })
+        }
         version => Err(AppError::InvalidFormat(format!(
             "unsupported format version {version}"
         ))),
     }
 }
 
-/// Encodes a header for our own methods, whose sizes are fixed or bounded by the RSA modulus.
+/// Encodes a version-1 header for our own methods, whose sizes are fixed or bounded by the RSA
+/// modulus.
 pub fn encode_versioned_header(
+    details: AlgorithmDetails,
+    key_material: &[u8],
+    nonce: &[u8],
+    tag_size: usize,
+) -> Vec<u8> {
+    encode_header(VERSION_1, details, key_material, nonce, tag_size)
+}
+
+/// Encodes a current-version header: the version-1 layout followed by the chunk size.
+pub fn encode_chunked_header(
+    details: AlgorithmDetails,
+    key_material: &[u8],
+    nonce: &[u8],
+    tag_size: usize,
+    chunk_size: usize,
+) -> Vec<u8> {
+    let mut encoded = encode_header(CURRENT_VERSION, details, key_material, nonce, tag_size);
+    encoded.extend_from_slice(&(chunk_size as u32).to_be_bytes());
+    encoded
+}
+
+fn encode_header(
+    version: u16,
     details: AlgorithmDetails,
     key_material: &[u8],
     nonce: &[u8],
@@ -81,7 +134,7 @@ pub fn encode_versioned_header(
     let mut encoded = Vec::with_capacity(
         PREAMBLE_SIZE + VERSIONED_METADATA_SIZE + key_material.len() + nonce.len(),
     );
-    encoded.extend_from_slice(&preamble(CURRENT_VERSION));
+    encoded.extend_from_slice(&preamble(version));
     encoded.extend_from_slice(&details.key_establishment.to_be_bytes());
     encoded.extend_from_slice(&details.data_cipher.to_be_bytes());
     encoded.extend_from_slice(&(key_material.len() as u32).to_be_bytes());
@@ -92,7 +145,7 @@ pub fn encode_versioned_header(
     encoded
 }
 
-fn read_versioned_header(reader: &mut dyn Read) -> Result<VersionedHeader> {
+fn read_versioned_header(reader: &mut dyn Read, version: u16) -> Result<VersionedHeader> {
     let mut metadata = [0_u8; VERSIONED_METADATA_SIZE];
     read_format_exact(
         reader,
@@ -120,7 +173,7 @@ fn read_versioned_header(reader: &mut dyn Read) -> Result<VersionedHeader> {
 
     let mut authenticated_bytes =
         Vec::with_capacity(PREAMBLE_SIZE + VERSIONED_METADATA_SIZE + key_material_len + nonce_len);
-    authenticated_bytes.extend_from_slice(&preamble(CURRENT_VERSION));
+    authenticated_bytes.extend_from_slice(&preamble(version));
     authenticated_bytes.extend_from_slice(&metadata);
     authenticated_bytes.extend_from_slice(&key_material);
     authenticated_bytes.extend_from_slice(&nonce);
@@ -224,11 +277,36 @@ mod tests {
         encoded.extend_from_slice(&u32::MAX.to_be_bytes());
         encoded.extend_from_slice(&12_u16.to_be_bytes());
         encoded.extend_from_slice(&16_u16.to_be_bytes());
-        let error = read_versioned_header(&mut Cursor::new(encoded))
+        let error = read_versioned_header(&mut Cursor::new(encoded), VERSION_1)
             .err()
             .unwrap();
         assert!(
             matches!(error, AppError::InvalidFormat(message) if message.contains("key-material"))
         );
+    }
+
+    #[test]
+    fn chunked_header_appends_an_authenticated_chunk_size() {
+        let encoded = encode_chunked_header(DETAILS, &[7; 32], &[9; 12], 16, 4096);
+
+        let Ok(FileHeader::Version2 { header, chunk_size }) =
+            read_header(&mut Cursor::new(&encoded))
+        else {
+            panic!("expected a version-2 header");
+        };
+        assert_eq!(chunk_size, 4096);
+        assert_eq!(header.details, DETAILS);
+        assert_eq!(header.authenticated_bytes, encoded);
+    }
+
+    #[test]
+    fn invalid_chunk_sizes_are_rejected() {
+        for chunk_size in [0, MAX_CHUNK_SIZE + 1] {
+            let encoded = encode_chunked_header(DETAILS, &[7; 32], &[9; 12], 16, chunk_size);
+            let error = read_header(&mut Cursor::new(encoded)).err().unwrap();
+            assert!(
+                matches!(error, AppError::InvalidFormat(message) if message.contains("chunk size"))
+            );
+        }
     }
 }
