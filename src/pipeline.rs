@@ -1,197 +1,115 @@
 use std::{
-    collections::BTreeMap,
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
     num::NonZero,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Mutex,
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
 };
 
-use crate::{AppError, Result};
+use crate::{AppError, Result, progress::Progress};
 
-pub struct Source<'a, R> {
-    pub reader: &'a mut R,
-    pub path: &'a Path,
-    pub action: &'static str,
+struct Slot {
+    chunk: Vec<u8>,
+    result: Vec<u8>,
 }
 
-pub struct Sink<'a, W> {
-    pub writer: &'a mut W,
-    pub path: &'a Path,
+struct Job {
+    index: u64,
+    last: bool,
+    slot: Slot,
+    reply: SyncSender<Result<Slot>>,
 }
 
-#[derive(Clone, Copy)]
-pub struct Layout {
-    /// Input bytes per chunk.
-    pub read_size: usize,
-    /// Trailing input bytes that are never transformed and are returned instead.
-    pub holdback: usize,
-    /// Extra room a transform may grow a chunk into.
-    pub spare: usize,
-    pub workers: usize,
-}
-
-impl Layout {
-    pub fn parallel(read_size: usize, spare: usize) -> Self {
-        Self {
-            read_size,
-            holdback: 0,
-            spare,
-            workers: thread::available_parallelism().map_or(1, NonZero::get),
-        }
-    }
-
-    pub fn sequential(read_size: usize, holdback: usize) -> Self {
-        Self {
-            read_size,
-            holdback,
-            spare: 0,
-            workers: 1,
-        }
-    }
-}
-
-/// `length` input bytes at the start of the buffer. Exactly one block, possibly empty, is last.
-#[derive(Clone, Copy)]
-pub struct Block {
-    pub index: u64,
-    pub length: usize,
-    pub last: bool,
-}
-
-struct Chunk {
-    buffer: Vec<u8>,
-    block: Block,
-    output: usize,
-}
-
-/// Reads chunks on one thread, transforms them on `layout.workers` threads, and writes them in
-/// order on the caller's thread. `transform` returns the output length; `on_written` receives
-/// each block's input length.
-pub fn run<R, W>(
-    source: Source<'_, R>,
-    sink: Sink<'_, W>,
-    layout: Layout,
-    transform: impl Fn(&mut [u8], Block) -> Result<usize> + Sync,
-    mut on_written: impl FnMut(usize),
-) -> Result<Vec<u8>>
-where
-    R: Read + Send,
-    W: Write,
-{
-    let buffers = layout.workers * 2 + 2;
-    let (empty_sender, empty_receiver) = sync_channel(buffers);
-    let (read_sender, read_receiver) = sync_channel::<Chunk>(buffers);
-    let (done_sender, done_receiver) = sync_channel::<Result<Chunk>>(buffers);
-    for _ in 0..buffers {
-        empty_sender
-            .send(vec![
-                0_u8;
-                layout.read_size + layout.holdback + layout.spare
-            ])
+pub(crate) fn run(
+    input: &mut dyn Read,
+    input_path: &Path,
+    chunk_size: usize,
+    output: &mut (dyn Write + Send),
+    output_path: &Path,
+    progress: &mut Progress,
+    transform: impl Fn(u64, bool, &[u8], &mut Vec<u8>) -> Result<()> + Sync,
+) -> Result<()> {
+    let workers = thread::available_parallelism().map_or(1, NonZero::get);
+    let slots = workers + 2;
+    let (free_sender, free_receiver) = sync_channel(slots);
+    for _ in 0..slots {
+        free_sender
+            .send(Slot {
+                chunk: Vec::with_capacity(chunk_size),
+                result: Vec::new(),
+            })
             .expect("receiver is alive");
     }
-    let read_receiver = Arc::new(Mutex::new(read_receiver));
+    let (job_sender, job_receiver) = sync_channel::<Job>(slots);
+    let job_receiver = Mutex::new(job_receiver);
+    let (reply_sender, reply_receiver) = sync_channel::<Receiver<Result<Slot>>>(slots);
 
     thread::scope(|scope| {
-        let reader = scope.spawn(move || read_chunks(source, layout, empty_receiver, read_sender));
-        for _ in 0..layout.workers {
-            let read_receiver = Arc::clone(&read_receiver);
-            let done_sender = done_sender.clone();
-            let transform = &transform;
-            scope.spawn(move || {
+        for _ in 0..workers {
+            scope.spawn(|| {
                 loop {
-                    let next = read_receiver.lock().expect("reader lock").recv();
-                    let Ok(mut chunk) = next else { break };
-                    let result = transform(&mut chunk.buffer, chunk.block).map(|output| {
-                        chunk.output = output;
-                        chunk
-                    });
-                    let failed = result.is_err();
-                    if done_sender.send(result).is_err() || failed {
-                        break;
-                    }
+                    let next = job_receiver.lock().expect("job lock").recv();
+                    let Ok(mut job) = next else { break };
+                    let outcome =
+                        transform(job.index, job.last, &job.slot.chunk, &mut job.slot.result);
+                    let _ = job.reply.send(outcome.map(|()| job.slot));
                 }
             });
         }
-        drop(read_receiver);
-        drop(done_sender);
+        let writer = scope.spawn(move || -> Result<()> {
+            for reply in reply_receiver {
+                let slot = reply.recv().expect("worker replies")?;
+                output
+                    .write_all(&slot.result)
+                    .map_err(|error| AppError::io("write the output file", output_path, error))?;
+                progress.advance(slot.chunk.len());
+                let _ = free_sender.send(slot);
+            }
+            Ok(())
+        });
 
-        let written = write_in_order(sink, done_receiver, empty_sender, &mut on_written);
-        let remainder = reader.join().expect("reader thread panicked");
-        written?;
-        remainder
+        let read = read_chunks(
+            input,
+            input_path,
+            chunk_size,
+            free_receiver,
+            job_sender,
+            reply_sender,
+        );
+        let written = writer.join().expect("writer thread panicked");
+        written.and(read)
     })
 }
 
-fn read_chunks<R: Read>(
-    source: Source<'_, R>,
-    layout: Layout,
-    empty: Receiver<Vec<u8>>,
-    full: SyncSender<Chunk>,
-) -> Result<Vec<u8>> {
-    let mut carry = Vec::with_capacity(layout.holdback);
-    for index in 0.. {
-        let Ok(mut buffer) = empty.recv() else { break };
-        buffer[..carry.len()].copy_from_slice(&carry);
-        let mut filled = carry.len();
-        let mut last = false;
-        while filled < layout.read_size + layout.holdback {
-            match source
-                .reader
-                .read(&mut buffer[filled..layout.read_size + layout.holdback])
-            {
-                Ok(0) => {
-                    last = true;
-                    break;
-                }
-                Ok(count) => filled += count,
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(AppError::io(source.action, source.path, error)),
-            }
-        }
-
-        let length = filled.saturating_sub(layout.holdback);
-        carry.clear();
-        carry.extend_from_slice(&buffer[length..filled]);
-        let block = Block {
-            index,
-            length,
-            last,
-        };
-        let chunk = Chunk {
-            buffer,
-            block,
-            output: 0,
-        };
-        if full.send(chunk).is_err() || last {
-            break;
-        }
-    }
-    Ok(carry)
-}
-
-fn write_in_order<W: Write>(
-    sink: Sink<'_, W>,
-    done: Receiver<Result<Chunk>>,
-    empty: SyncSender<Vec<u8>>,
-    on_written: &mut impl FnMut(usize),
+fn read_chunks(
+    input: &mut dyn Read,
+    input_path: &Path,
+    chunk_size: usize,
+    free_slots: Receiver<Slot>,
+    jobs: SyncSender<Job>,
+    replies_in_order: SyncSender<Receiver<Result<Slot>>>,
 ) -> Result<()> {
-    let mut pending = BTreeMap::new();
-    let mut next = 0;
-    for result in done {
-        let chunk = result?;
-        pending.insert(chunk.block.index, chunk);
-        while let Some(chunk) = pending.remove(&next) {
-            sink.writer
-                .write_all(&chunk.buffer[..chunk.output])
-                .map_err(|error| AppError::io("write the output file", sink.path, error))?;
-            on_written(chunk.block.length);
-            let _ = empty.send(chunk.buffer);
-            next += 1;
+    for index in 0.. {
+        let Ok(mut slot) = free_slots.recv() else {
+            break;
+        };
+        slot.chunk.clear();
+        Read::take(&mut *input, chunk_size as u64)
+            .read_to_end(&mut slot.chunk)
+            .map_err(|error| AppError::io("read the input file", input_path, error))?;
+        let last = slot.chunk.len() < chunk_size;
+        let (reply, reply_receiver) = sync_channel(1);
+        let job = Job {
+            index,
+            last,
+            slot,
+            reply,
+        };
+        if replies_in_order.send(reply_receiver).is_err() || jobs.send(job).is_err() || last {
+            break;
         }
     }
     Ok(())
@@ -199,141 +117,132 @@ fn write_in_order<W: Write>(
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Cursor};
-
     use super::*;
 
-    const CHUNK: usize = 1024;
-
-    fn run_on(
-        input: &[u8],
-        layout: Layout,
-        transform: impl Fn(&mut [u8], Block) -> Result<usize> + Sync,
-    ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let mut reader = Cursor::new(input.to_vec());
-        let mut output = Vec::new();
-        let remainder = run(
-            Source {
-                reader: &mut reader,
-                path: Path::new("input"),
-                action: "read",
-            },
-            Sink {
-                writer: &mut output,
-                path: Path::new("output"),
-            },
-            layout,
-            transform,
-            |_| {},
-        )?;
-        Ok((output, remainder))
-    }
-
-    fn frame(buffer: &mut [u8], block: Block) -> Result<usize> {
-        buffer[block.length..block.length + 8].copy_from_slice(&block.index.to_be_bytes());
-        buffer[block.length + 8] = u8::from(block.last);
-        Ok(block.length + 9)
-    }
-
     #[test]
-    fn parallel_chunks_are_written_in_order_and_only_the_final_block_is_last() {
-        for length in [0, 1, CHUNK, CHUNK * 7 + 5, CHUNK * 8] {
+    fn chunks_are_written_in_order_and_only_the_first_short_chunk_is_last() {
+        const CHUNK: usize = 4;
+        let slots = thread::available_parallelism().map_or(1, NonZero::get) + 2;
+        for length in [
+            0,
+            3,
+            CHUNK,
+            CHUNK * slots,
+            CHUNK * slots + 1,
+            CHUNK * slots * 3 + 3,
+        ] {
             let input: Vec<u8> = (0..length).map(|i| i as u8).collect();
-            let mut layout = Layout::parallel(CHUNK, 9);
-            layout.workers = 4;
-            let (output, remainder) = run_on(&input, layout, frame).unwrap();
+            let mut output = Vec::new();
+            run(
+                &mut input.as_slice(),
+                Path::new("input"),
+                CHUNK,
+                &mut output,
+                Path::new("output"),
+                &mut Progress::new("Testing", None),
+                |index, last, chunk, framed| {
+                    framed.clear();
+                    framed.extend_from_slice(chunk);
+                    framed.extend_from_slice(&index.to_be_bytes());
+                    framed.push(u8::from(last));
+                    Ok(())
+                },
+            )
+            .unwrap();
 
+            let chunk_count = length / CHUNK + 1;
             let mut expected = Vec::new();
-            let blocks = input.len() / CHUNK + 1;
-            for (index, chunk) in input
-                .chunks(CHUNK)
-                .chain([&[][..]])
-                .take(blocks)
-                .enumerate()
-            {
-                expected.extend_from_slice(chunk);
+            for index in 0..chunk_count {
+                let start = index * CHUNK;
+                expected.extend_from_slice(&input[start..length.min(start + CHUNK)]);
                 expected.extend_from_slice(&(index as u64).to_be_bytes());
-                expected.push(u8::from(index + 1 == blocks));
+                expected.push(u8::from(index + 1 == chunk_count));
             }
             assert_eq!(output, expected, "{length}");
-            assert!(remainder.is_empty());
         }
     }
 
     #[test]
-    fn sequential_layout_returns_the_holdback() {
-        let input: Vec<u8> = (0..CHUNK * 3 + 123).map(|i| i as u8).collect();
-        let (output, remainder) = run_on(&input, Layout::sequential(CHUNK, 16), |buffer, block| {
-            buffer[..block.length]
-                .iter_mut()
-                .for_each(|byte| *byte = !*byte);
-            Ok(block.length)
-        })
-        .unwrap();
-        let (body, tail) = input.split_at(input.len() - 16);
-        assert_eq!(output, body.iter().map(|byte| !byte).collect::<Vec<_>>());
-        assert_eq!(remainder, tail);
-
-        let short = run_on(b"short", Layout::sequential(CHUNK, 16), |_, block| {
-            Ok(block.length)
-        });
-        assert_eq!(short.unwrap(), (Vec::new(), b"short".to_vec()));
-    }
-
-    #[test]
-    fn transform_errors_stop_the_pipeline() {
-        let mut reader = io::repeat(0);
-        let mut output = Vec::new();
+    fn transform_errors_stop_an_endless_input() {
         let result = run(
-            Source {
-                reader: &mut reader,
-                path: Path::new("input"),
-                action: "read",
+            &mut std::io::repeat(0),
+            Path::new("input"),
+            4,
+            &mut Vec::new(),
+            Path::new("output"),
+            &mut Progress::new("Testing", None),
+            |index, _, _, _| match index {
+                100 => Err(AppError::AuthenticationFailed),
+                _ => Ok(()),
             },
-            Sink {
-                writer: &mut output,
-                path: Path::new("output"),
-            },
-            Layout::parallel(CHUNK, 0),
-            |_, block| {
-                if block.index == 5 {
-                    Err(AppError::AuthenticationFailed)
-                } else {
-                    Ok(block.length)
-                }
-            },
-            |_| {},
         );
         assert!(matches!(result, Err(AppError::AuthenticationFailed)));
     }
 
     #[test]
-    fn write_errors_stop_the_pipeline() {
+    fn write_errors_stop_an_endless_input() {
         struct Broken;
         impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("disk full"))
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk full"))
             }
-            fn flush(&mut self) -> io::Result<()> {
+            fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
             }
         }
 
-        let mut reader = io::repeat(0);
         let result = run(
-            Source {
-                reader: &mut reader,
-                path: Path::new("input"),
-                action: "read",
+            &mut std::io::repeat(0),
+            Path::new("input"),
+            4,
+            &mut Broken,
+            Path::new("output"),
+            &mut Progress::new("Testing", None),
+            |_, _, chunk, result| {
+                result.clear();
+                result.extend_from_slice(chunk);
+                Ok(())
             },
-            Sink {
-                writer: &mut Broken,
-                path: Path::new("output"),
-            },
-            Layout::parallel(CHUNK, 0),
-            |_, block| Ok(block.length),
-            |_| {},
         );
-        assert!(matches!(result, Err(AppError::Io { .. })));
+        assert!(matches!(
+            result,
+            Err(AppError::Io {
+                action: "write the output file",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn read_errors_are_reported_after_pending_chunks_drain() {
+        struct Unplugged;
+        impl Read for Unplugged {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unplugged"))
+            }
+        }
+
+        let mut output = Vec::new();
+        let result = run(
+            &mut [7_u8; 10].chain(Unplugged),
+            Path::new("input"),
+            4,
+            &mut output,
+            Path::new("output"),
+            &mut Progress::new("Testing", None),
+            |_, _, chunk, result| {
+                result.clear();
+                result.extend_from_slice(chunk);
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(AppError::Io {
+                action: "read the input file",
+                ..
+            })
+        ));
+        assert_eq!(output, [7; 8]);
     }
 }

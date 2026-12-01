@@ -56,9 +56,7 @@ impl EncryptionSession {
 }
 
 pub enum Decryptor {
-    /// Version-1 and legacy files: one AEAD stream with a trailing tag.
     Stream(StreamDecryptor),
-    /// Current files: independently authenticated chunks of `chunk_size` plaintext bytes.
     Chunked {
         cipher: ChunkCipher,
         chunk_size: usize,

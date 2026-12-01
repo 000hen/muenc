@@ -1,8 +1,7 @@
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 use crate::{
@@ -13,11 +12,11 @@ use crate::{
     },
     file_format,
     io::{TransactionalOutput, open_input},
-    pipeline::{self, Layout, Sink, Source},
+    pipeline,
     progress::Progress,
 };
 
-const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
 const DEFAULT_KEY_DIRECTORY: &str = ".muenc";
 const PRIVATE_KEY_FILE: &str = "private_key.pem";
 const PUBLIC_KEY_FILE: &str = "public_key.pem";
@@ -75,29 +74,19 @@ pub fn encrypt(
 ) -> Result<()> {
     let public_key_pem = read_file(public_key_path, "read the public key")?;
     let session = prepare_encryption(&public_key_pem, cipher)?;
-    let tag_size = session.tag_size;
 
     let mut input = open_input(input_path)?;
     let mut output = TransactionalOutput::new(output_path)?;
     write_output(&mut output, &session.header, output_path)?;
     let mut progress = Progress::new("Encrypting", input.size);
     pipeline::run(
-        Source {
-            reader: &mut input.reader,
-            path: input_path,
-            action: "read the input file",
-        },
-        Sink {
-            writer: &mut output,
-            path: output_path,
-        },
-        Layout::parallel(session.chunk_size, tag_size),
-        |buffer, block| {
-            let (data, tag) = buffer[..block.length + tag_size].split_at_mut(block.length);
-            session.cipher.seal(block.index, block.last, data, tag)?;
-            Ok(block.length + tag_size)
-        },
-        |count| progress.advance(count),
+        &mut input.reader,
+        input_path,
+        session.chunk_size,
+        &mut output,
+        output_path,
+        &mut progress,
+        |index, last, plaintext, sealed| session.cipher.seal(index, last, plaintext, sealed),
     )?;
     output.commit()?;
     progress.finish();
@@ -128,68 +117,77 @@ where
         passphrase.as_deref(),
     )?;
     let tag_size = session.tag_size;
+    let header_size = session.header_size;
 
     let mut output = TransactionalOutput::new(output_path)?;
-    let mut progress = Progress::new(
-        "Decrypting",
-        input
-            .size
-            .map(|size| size.saturating_sub(session.header_size as u64)),
-    );
-    let source = Source {
-        reader: &mut input.reader,
-        path: input_path,
-        action: "read the encrypted file",
-    };
-    let sink = Sink {
-        writer: &mut output,
-        path: output_path,
-    };
-    match session.decryptor {
+    let mut decryptor = match session.decryptor {
         Decryptor::Chunked { cipher, chunk_size } => {
+            let mut progress = Progress::new(
+                "Decrypting",
+                input
+                    .size
+                    .map(|size| size.saturating_sub(header_size as u64)),
+            );
             pipeline::run(
-                source,
-                sink,
-                Layout::parallel(chunk_size + tag_size, 0),
-                |buffer, block| {
-                    let length = block.length.checked_sub(tag_size).ok_or_else(missing_tag)?;
-                    let (data, tag) = buffer[..block.length].split_at_mut(length);
-                    cipher.open(block.index, block.last, data, tag)?;
-                    Ok(length)
-                },
-                |count| progress.advance(count),
+                &mut input.reader,
+                input_path,
+                chunk_size + tag_size,
+                &mut output,
+                output_path,
+                &mut progress,
+                |index, last, sealed, plaintext| cipher.open(index, last, sealed, plaintext),
             )?;
+            output.commit()?;
+            progress.finish();
+            return Ok(());
         }
-        Decryptor::Stream(decryptor) => {
-            let decryptor = Mutex::new(decryptor);
-            let tag = pipeline::run(
-                source,
-                sink,
-                Layout::sequential(STREAM_CHUNK_SIZE, tag_size),
-                |buffer, block| {
-                    decryptor
-                        .lock()
-                        .expect("decryptor lock")
-                        .update_in_place(&mut buffer[..block.length])?;
-                    Ok(block.length)
-                },
-                |count| progress.advance(count),
-            )?;
-            if tag.len() != tag_size {
-                return Err(missing_tag());
-            }
-            let mut decryptor = decryptor.into_inner().expect("decryptor lock");
-            decryptor.set_authentication_tag(&tag)?;
-            decryptor.finalize(&mut [])?;
+        Decryptor::Stream(decryptor) => decryptor,
+    };
+
+    // Truncated files are rejected after the loop by the authentication-tag check.
+    let ciphertext_size = input
+        .size
+        .map(|file_size| file_size.saturating_sub((header_size + tag_size) as u64));
+    let mut input_buffer = vec![0_u8; STREAM_BUFFER_SIZE];
+    let mut pending = Vec::with_capacity(STREAM_BUFFER_SIZE + tag_size);
+    let mut output_buffer = vec![0_u8; STREAM_BUFFER_SIZE + session.block_size];
+    let mut progress = Progress::new("Decrypting", ciphertext_size);
+
+    loop {
+        let count = input
+            .reader
+            .read(&mut input_buffer)
+            .map_err(|error| AppError::io("read the encrypted file", input_path, error))?;
+        if count == 0 {
+            break;
         }
+        pending.extend_from_slice(&input_buffer[..count]);
+        let ciphertext_count = pending.len().saturating_sub(tag_size);
+        if ciphertext_count == 0 {
+            continue;
+        }
+
+        let decrypted = decryptor.update(
+            &pending[..ciphertext_count],
+            &mut output_buffer[..ciphertext_count + session.block_size],
+        )?;
+        write_output(&mut output, &output_buffer[..decrypted], output_path)?;
+        progress.advance(ciphertext_count);
+        pending.copy_within(ciphertext_count.., 0);
+        pending.truncate(tag_size);
     }
+
+    if pending.len() != tag_size {
+        return Err(AppError::InvalidFormat(
+            "missing or incomplete authentication tag".into(),
+        ));
+    }
+    decryptor.set_authentication_tag(&pending)?;
+    let final_count = decryptor.finalize(&mut output_buffer)?;
+    write_output(&mut output, &output_buffer[..final_count], output_path)?;
     output.commit()?;
     progress.finish();
     Ok(())
-}
-
-fn missing_tag() -> AppError {
-    AppError::InvalidFormat("missing or incomplete authentication tag".into())
 }
 
 fn read_file(path: &Path, action: &'static str) -> Result<Vec<u8>> {

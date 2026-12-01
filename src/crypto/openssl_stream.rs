@@ -1,13 +1,10 @@
-use openssl::cipher::{self, CipherRef};
-use openssl::cipher_ctx::{CipherCtx, CipherCtxRef};
-use openssl::error::ErrorStack;
-use openssl::symm::Cipher;
+use openssl::symm::{Cipher, Crypter, Mode};
 
-use crate::{AppError, Result};
+use crate::{AppError, Result, crypto::TAG_SIZE};
 
 /// Seals chunks independently; each nonce binds the chunk index and whether it is the last.
 pub struct ChunkCipher {
-    cipher: &'static CipherRef,
+    cipher: Cipher,
     data_key: Vec<u8>,
     nonce: Vec<u8>,
     header: Vec<u8>,
@@ -16,85 +13,102 @@ pub struct ChunkCipher {
 impl ChunkCipher {
     pub(crate) fn new(cipher: Cipher, data_key: Vec<u8>, nonce: Vec<u8>, header: Vec<u8>) -> Self {
         Self {
-            cipher: evp_cipher(cipher),
+            cipher,
             data_key,
             nonce,
             header,
         }
     }
 
-    pub fn seal(&self, index: u64, last: bool, data: &mut [u8], tag: &mut [u8]) -> Result<()> {
-        let mut context = self
-            .context(index, last, CipherCtxRef::encrypt_init)
-            .map_err(|error| AppError::crypto("initializing chunk encryption", error))?;
-        update_in_place(&mut context, data)
-            .and_then(|()| context.cipher_final(&mut []))
-            .and_then(|_| context.tag(tag))
-            .map_err(|error| AppError::crypto("encrypting file data", error))
-    }
-
-    pub fn open(&self, index: u64, last: bool, data: &mut [u8], tag: &[u8]) -> Result<()> {
-        let mut context = self
-            .context(index, last, CipherCtxRef::decrypt_init)
-            .map_err(|error| AppError::crypto("initializing chunk decryption", error))?;
-        update_in_place(&mut context, data)
-            .and_then(|()| context.set_tag(tag))
-            .map_err(|error| AppError::crypto("decrypting file data", error))?;
-        context
-            .cipher_final(&mut [])
-            .map(drop)
-            .map_err(|_| AppError::AuthenticationFailed)
-    }
-
-    fn context(
+    /// Replaces `sealed` with the ciphertext followed by its authentication tag.
+    pub fn seal(
         &self,
         index: u64,
         last: bool,
-        init: Init,
-    ) -> std::result::Result<CipherCtx, ErrorStack> {
+        plaintext: &[u8],
+        sealed: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut crypter = self.crypter(Mode::Encrypt, index, last)?;
+        sealed.resize(plaintext.len() + self.cipher.block_size() + TAG_SIZE, 0);
+        let length = crypter
+            .update(plaintext, sealed)
+            .and_then(|count| Ok(count + crypter.finalize(&mut sealed[count..])?))
+            .and_then(|length| {
+                crypter
+                    .get_tag(&mut sealed[length..length + TAG_SIZE])
+                    .map(|()| length + TAG_SIZE)
+            })
+            .map_err(|error| AppError::crypto("encrypting file data", error))?;
+        sealed.truncate(length);
+        Ok(())
+    }
+
+    /// Replaces `plaintext` with the authenticated contents of `sealed`.
+    pub fn open(
+        &self,
+        index: u64,
+        last: bool,
+        sealed: &[u8],
+        plaintext: &mut Vec<u8>,
+    ) -> Result<()> {
+        let ciphertext_size = sealed.len().checked_sub(TAG_SIZE).ok_or_else(|| {
+            AppError::InvalidFormat("missing or incomplete authentication tag".into())
+        })?;
+        let (ciphertext, tag) = sealed.split_at(ciphertext_size);
+        let mut crypter = self.crypter(Mode::Decrypt, index, last)?;
+        plaintext.resize(ciphertext_size + self.cipher.block_size(), 0);
+        let count = crypter
+            .update(ciphertext, plaintext)
+            .and_then(|count| crypter.set_tag(tag).map(|()| count))
+            .map_err(|error| AppError::crypto("decrypting file data", error))?;
+        let length = count
+            + crypter
+                .finalize(&mut plaintext[count..])
+                .map_err(|_| AppError::AuthenticationFailed)?;
+        plaintext.truncate(length);
+        Ok(())
+    }
+
+    fn crypter(&self, mode: Mode, index: u64, last: bool) -> Result<Crypter> {
+        Crypter::new(
+            self.cipher,
+            mode,
+            &self.data_key,
+            Some(&self.chunk_nonce(index, last)),
+        )
+        .and_then(|mut crypter| crypter.aad_update(&self.header).map(|()| crypter))
+        .map_err(|error| AppError::crypto("initializing the chunk cipher", error))
+    }
+
+    fn chunk_nonce(&self, index: u64, last: bool) -> Vec<u8> {
         let mut nonce = self.nonce.clone();
-        let counter = nonce.len() - 9..nonce.len() - 1;
-        for (byte, index_byte) in nonce[counter].iter_mut().zip(index.to_be_bytes()) {
+        let index_bytes = nonce.len() - 9..nonce.len() - 1;
+        for (byte, index_byte) in nonce[index_bytes].iter_mut().zip(index.to_be_bytes()) {
             *byte ^= index_byte;
         }
         *nonce.last_mut().expect("nonce is not empty") ^= u8::from(last);
-
-        let mut context = new_context(self.cipher, &self.data_key, &nonce, init)?;
-        context.cipher_update(&self.header, None)?;
-        Ok(context)
+        nonce
     }
 }
 
-/// Decrypts version-1 and legacy files, which are a single AEAD stream.
-pub struct StreamDecryptor(CipherCtx);
+pub struct StreamDecryptor(Crypter);
 
 impl StreamDecryptor {
     pub(crate) fn new(cipher: Cipher, data_key: &[u8], nonce: &[u8]) -> Result<Self> {
-        new_context(
-            evp_cipher(cipher),
-            data_key,
-            nonce,
-            CipherCtxRef::decrypt_init,
-        )
-        .map(Self)
-        .map_err(|error| AppError::crypto("initializing file decryption", error))
+        Crypter::new(cipher, Mode::Decrypt, data_key, Some(nonce))
+            .map(Self)
+            .map_err(|error| AppError::crypto("initializing file decryption", error))
     }
 
     pub(crate) fn authenticate_header(&mut self, header: &[u8]) -> Result<()> {
         self.0
-            .cipher_update(header, None)
-            .map(drop)
+            .aad_update(header)
             .map_err(|error| AppError::crypto("authenticating the encrypted-file header", error))
     }
 
     pub fn update(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize> {
         self.0
-            .cipher_update(input, Some(output))
-            .map_err(|error| AppError::crypto("decrypting file data", error))
-    }
-
-    pub fn update_in_place(&mut self, data: &mut [u8]) -> Result<()> {
-        update_in_place(&mut self.0, data)
+            .update(input, output)
             .map_err(|error| AppError::crypto("decrypting file data", error))
     }
 
@@ -106,41 +120,7 @@ impl StreamDecryptor {
 
     pub fn finalize(&mut self, output: &mut [u8]) -> Result<usize> {
         self.0
-            .cipher_final(output)
+            .finalize(output)
             .map_err(|_| AppError::AuthenticationFailed)
     }
-}
-
-fn evp_cipher(cipher: Cipher) -> &'static CipherRef {
-    cipher::Cipher::from_nid(cipher.nid()).expect("data ciphers are built into OpenSSL")
-}
-
-type Init = fn(
-    &mut CipherCtxRef,
-    Option<&CipherRef>,
-    Option<&[u8]>,
-    Option<&[u8]>,
-) -> std::result::Result<(), ErrorStack>;
-
-fn new_context(
-    cipher: &CipherRef,
-    data_key: &[u8],
-    nonce: &[u8],
-    init: Init,
-) -> std::result::Result<CipherCtx, ErrorStack> {
-    let mut context = CipherCtx::new()?;
-    init(&mut context, Some(cipher), None, None)?;
-    context.set_iv_length(nonce.len())?;
-    init(&mut context, None, Some(data_key), Some(nonce))?;
-    Ok(context)
-}
-
-fn update_in_place(
-    context: &mut CipherCtx,
-    data: &mut [u8],
-) -> std::result::Result<(), ErrorStack> {
-    let length = data.len();
-    let written = context.cipher_update_inplace(data, length)?;
-    debug_assert_eq!(written, length);
-    Ok(())
 }

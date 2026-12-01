@@ -16,14 +16,14 @@ pub fn is_stdio(path: &Path) -> bool {
 }
 
 pub struct Input {
-    pub reader: BufReader<Box<dyn Read + Send>>,
+    pub reader: BufReader<Box<dyn Read>>,
     pub size: Option<u64>,
 }
 
 pub fn open_input(path: &Path) -> Result<Input> {
     if is_stdio(path) {
         return Ok(Input {
-            reader: BufReader::new(Box::new(io::stdin())),
+            reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(io::stdin())),
             size: None,
         });
     }
@@ -35,7 +35,7 @@ pub fn open_input(path: &Path) -> Result<Input> {
         .map_err(|error| AppError::io("read input-file metadata", path, error))?
         .len();
     Ok(Input {
-        reader: BufReader::new(Box::new(file)),
+        reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(file)),
         size: Some(size),
     })
 }
@@ -52,8 +52,8 @@ pub struct TransactionalOutput {
 impl TransactionalOutput {
     /// Creates an output whose temporary file is private from the moment it is opened.
     pub fn new(destination: &Path) -> Result<Self> {
-        let to_stdout = is_stdio(destination);
-        let (parent, stem) = if to_stdout {
+        let is_stdout_spool = is_stdio(destination);
+        let (parent, stem) = if is_stdout_spool {
             (std::env::temp_dir(), "muenc-stdout")
         } else {
             (
@@ -79,10 +79,8 @@ impl TransactionalOutput {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            // The stdout spool is deleted right after it is copied, so let Windows keep it in
-            // the cache instead of eagerly writing it back.
             #[cfg(windows)]
-            if to_stdout {
+            if is_stdout_spool {
                 use std::os::windows::fs::OpenOptionsExt;
                 const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
                 options.attributes(FILE_ATTRIBUTE_TEMPORARY);
@@ -93,7 +91,7 @@ impl TransactionalOutput {
                     return Ok(Self {
                         destination: destination.to_path_buf(),
                         temporary_path,
-                        writer: Some(BufWriter::new(file)),
+                        writer: Some(BufWriter::with_capacity(BUFFER_SIZE, file)),
                         committed: false,
                     });
                 }
@@ -119,21 +117,19 @@ impl TransactionalOutput {
     }
 
     pub fn commit(mut self) -> Result<()> {
-        let to_stdout = is_stdio(&self.destination);
+        let is_stdout_spool = is_stdio(&self.destination);
         if let Some(mut writer) = self.writer.take() {
             writer.flush().map_err(|error| {
                 AppError::io("flush the output file", &self.temporary_path, error)
             })?;
-            // Durability only matters for a file published by rename; the stdout spool is
-            // read back from the cache and removed.
-            if !to_stdout {
+            if !is_stdout_spool {
                 writer.get_ref().sync_all().map_err(|error| {
                     AppError::io("synchronize the output file", &self.temporary_path, error)
                 })?;
             }
         }
 
-        if to_stdout {
+        if is_stdout_spool {
             let file = File::open(&self.temporary_path).map_err(|error| {
                 AppError::io("reopen authenticated output", &self.temporary_path, error)
             })?;

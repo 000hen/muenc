@@ -22,7 +22,6 @@ const MAX_CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub enum FileHeader {
     Legacy,
     Version1(VersionedHeader),
-    /// Independently authenticated chunks of `chunk_size` plaintext bytes.
     Version2 {
         header: VersionedHeader,
         chunk_size: usize,
@@ -30,7 +29,6 @@ pub enum FileHeader {
 }
 
 impl FileHeader {
-    /// Returns the header and, for version 2, its chunk size.
     pub(crate) fn versioned(
         self,
         nonce_size: usize,
@@ -110,18 +108,7 @@ pub fn encode_versioned_header(
     nonce: &[u8],
     tag_size: usize,
 ) -> Vec<u8> {
-    let mut encoded = Vec::with_capacity(
-        PREAMBLE_SIZE + VERSIONED_METADATA_SIZE + key_material.len() + nonce.len(),
-    );
-    encoded.extend_from_slice(&preamble(VERSION_1));
-    encoded.extend_from_slice(&details.key_establishment.to_be_bytes());
-    encoded.extend_from_slice(&details.data_cipher.to_be_bytes());
-    encoded.extend_from_slice(&(key_material.len() as u32).to_be_bytes());
-    encoded.extend_from_slice(&(nonce.len() as u16).to_be_bytes());
-    encoded.extend_from_slice(&(tag_size as u16).to_be_bytes());
-    encoded.extend_from_slice(key_material);
-    encoded.extend_from_slice(nonce);
-    encoded
+    encode_header(VERSION_1, details, key_material, nonce, tag_size)
 }
 
 /// Encodes a current-version header: the version-1 layout followed by the chunk size.
@@ -132,9 +119,29 @@ pub fn encode_chunked_header(
     tag_size: usize,
     chunk_size: usize,
 ) -> Vec<u8> {
-    let mut encoded = encode_versioned_header(details, key_material, nonce, tag_size);
-    encoded[MAGIC_PREFIX.len()..PREAMBLE_SIZE].copy_from_slice(&CURRENT_VERSION.to_be_bytes());
+    let mut encoded = encode_header(CURRENT_VERSION, details, key_material, nonce, tag_size);
     encoded.extend_from_slice(&(chunk_size as u32).to_be_bytes());
+    encoded
+}
+
+fn encode_header(
+    version: u16,
+    details: AlgorithmDetails,
+    key_material: &[u8],
+    nonce: &[u8],
+    tag_size: usize,
+) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(
+        PREAMBLE_SIZE + VERSIONED_METADATA_SIZE + key_material.len() + nonce.len(),
+    );
+    encoded.extend_from_slice(&preamble(version));
+    encoded.extend_from_slice(&details.key_establishment.to_be_bytes());
+    encoded.extend_from_slice(&details.data_cipher.to_be_bytes());
+    encoded.extend_from_slice(&(key_material.len() as u32).to_be_bytes());
+    encoded.extend_from_slice(&(nonce.len() as u16).to_be_bytes());
+    encoded.extend_from_slice(&(tag_size as u16).to_be_bytes());
+    encoded.extend_from_slice(key_material);
+    encoded.extend_from_slice(nonce);
     encoded
 }
 
