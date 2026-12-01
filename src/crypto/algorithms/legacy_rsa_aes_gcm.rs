@@ -8,7 +8,7 @@ use crate::{
 };
 
 use super::super::{
-    DATA_KEY_SIZE, DecryptionSession, StreamDecryptor, key_utils::load_private_key,
+    DATA_KEY_SIZE, DecryptionSession, Decryptor, StreamDecryptor, key_utils::load_private_key,
 };
 
 /// Decrypt-only support for files written before the versioned header existed.
@@ -38,7 +38,11 @@ pub(crate) fn prepare_decryption(
         return Err(AppError::AuthenticationFailed);
     }
     Ok(DecryptionSession {
-        decryptor: StreamDecryptor::new(Cipher::aes_256_gcm(), &data_key, &nonce)?,
+        decryptor: Decryptor::Stream(StreamDecryptor::new(
+            Cipher::aes_256_gcm(),
+            &data_key,
+            &nonce,
+        )?),
         tag_size: LEGACY_TAG_SIZE,
         header_size: LEGACY_MAGIC.len() + key_material.len() + nonce.len(),
     })

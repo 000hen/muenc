@@ -10,7 +10,7 @@ use muenc::{
     crypto::{CipherAlgorithm, KeyAlgorithm, method_for_header, prepare_encryption},
     file_format::{
         CURRENT_VERSION, LEGACY_MAGIC, LEGACY_NONCE_SIZE, LEGACY_TAG_SIZE, MAGIC_PREFIX,
-        PREAMBLE_SIZE, read_header,
+        PREAMBLE_SIZE, VERSION_1, preamble, read_header,
     },
 };
 use openssl::{
@@ -265,7 +265,7 @@ impl Drop for TestDirectory {
 }
 
 #[test]
-fn rsa_round_trip_uses_version_one_and_supports_in_place_operation() {
+fn rsa_round_trip_uses_the_current_version_and_supports_in_place_operation() {
     let directory = TestDirectory::new();
     let keys = directory.path("keys");
     let input = directory.path("input.bin");
@@ -580,4 +580,151 @@ fn check_legacy_compatibility(passphrase: Option<&[u8]>) {
     .unwrap_err();
     assert!(matches!(error, AppError::AuthenticationFailed));
     assert_eq!(fs::read(&output_path).unwrap(), plaintext);
+}
+
+const CHUNK_SIZE: usize = 1024 * 1024;
+const TAG_SIZE: usize = 16;
+
+/// Splits a current-version file into its header and stored chunks.
+fn split_chunks(encoded: &[u8], plaintext_len: usize) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let chunk_count = plaintext_len / CHUNK_SIZE + 1;
+    let header_len = encoded.len() - plaintext_len - chunk_count * TAG_SIZE;
+    let (header, body) = encoded.split_at(header_len);
+    let chunks = body
+        .chunks(CHUNK_SIZE + TAG_SIZE)
+        .map(<[u8]>::to_vec)
+        .collect::<Vec<_>>();
+    assert_eq!(chunks.len(), chunk_count);
+    (header.to_vec(), chunks)
+}
+
+#[test]
+fn chunked_files_reject_reordering_removal_truncation_and_extension() {
+    let directory = TestDirectory::new();
+    let keys = directory.path("keys");
+    let input = directory.path("input.bin");
+    let encrypted = directory.path("input.enc");
+    let damaged = directory.path("damaged.enc");
+    let output = directory.path("output.bin");
+    application::generate_keypair(&keys, None, KeyAlgorithm::X25519).unwrap();
+
+    for plaintext_len in [2 * CHUNK_SIZE, 2 * CHUNK_SIZE + CHUNK_SIZE / 2] {
+        let plaintext: Vec<u8> = (0..plaintext_len)
+            .map(|index| (index % 253) as u8)
+            .collect();
+        fs::write(&input, &plaintext).unwrap();
+        application::encrypt(&input, &encrypted, &keys.join("public_key.pem"), None).unwrap();
+        let encoded = fs::read(&encrypted).unwrap();
+        let (header, chunks) = split_chunks(&encoded, plaintext_len);
+        assert_eq!(
+            &header[header.len() - 4..],
+            &(CHUNK_SIZE as u32).to_be_bytes()
+        );
+
+        let join = |chunks: &[Vec<u8>]| [header.clone(), chunks.concat()].concat();
+        let last = chunks.len() - 1;
+        let mut reordered = chunks.clone();
+        reordered.swap(0, 1);
+        let mut final_duplicated = chunks.clone();
+        final_duplicated.push(chunks[last].clone());
+        let mut other_chunk_size = encoded.clone();
+        other_chunk_size[header.len() - 1] ^= 0x01;
+        let cases = [
+            ("reordered", join(&reordered)),
+            (
+                "middle chunk removed",
+                join(&[chunks[0].clone(), chunks[last].clone()]),
+            ),
+            ("final chunk removed", join(&chunks[..last])),
+            ("final chunk duplicated", join(&final_duplicated)),
+            ("one byte truncated", encoded[..encoded.len() - 1].to_vec()),
+            ("one byte appended", [&encoded[..], &[0]].concat()),
+            ("chunk size changed", other_chunk_size),
+        ];
+        for (name, bytes) in cases {
+            fs::write(&damaged, bytes).unwrap();
+            let error = application::decrypt(
+                &damaged,
+                &output,
+                &keys.join("private_key.pem"),
+                || unreachable!(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    AppError::AuthenticationFailed | AppError::InvalidFormat(_)
+                ),
+                "{plaintext_len} {name}: {error}"
+            );
+            assert!(!output.exists(), "{plaintext_len} {name}");
+        }
+
+        application::decrypt(
+            &encrypted,
+            &output,
+            &keys.join("private_key.pem"),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&output).unwrap(), plaintext);
+        fs::remove_file(&output).unwrap();
+    }
+}
+
+#[test]
+fn decrypts_version_one_single_stream_files() {
+    let directory = TestDirectory::new();
+    let encrypted = directory.path("version1.enc");
+    let output = directory.path("output.bin");
+    let private_key = directory.path("private.pem");
+    let keys = KeyAlgorithm::X25519
+        .key_establishment()
+        .generate_keypair(None)
+        .unwrap();
+    fs::write(&private_key, &keys.private_key_pem).unwrap();
+    let plaintext: Vec<u8> = (0..2 * CHUNK_SIZE + 77)
+        .map(|index| (index % 241) as u8)
+        .collect();
+
+    for (cipher, cipher_id) in [
+        (Cipher::aes_256_gcm(), 1_u16),
+        (Cipher::chacha20_poly1305(), 2),
+    ] {
+        let encapsulation = KeyAlgorithm::X25519
+            .key_establishment()
+            .encapsulate(&keys.public_key_pem)
+            .unwrap();
+        let nonce = [0x5a_u8; 12];
+        let mut header = preamble(VERSION_1).to_vec();
+        header.extend_from_slice(&2_u16.to_be_bytes());
+        header.extend_from_slice(&cipher_id.to_be_bytes());
+        header.extend_from_slice(&(encapsulation.key_material.len() as u32).to_be_bytes());
+        header.extend_from_slice(&(nonce.len() as u16).to_be_bytes());
+        header.extend_from_slice(&(TAG_SIZE as u16).to_be_bytes());
+        header.extend_from_slice(&encapsulation.key_material);
+        header.extend_from_slice(&nonce);
+
+        let mut crypter =
+            Crypter::new(cipher, Mode::Encrypt, &encapsulation.data_key, Some(&nonce)).unwrap();
+        crypter.aad_update(&header).unwrap();
+        let mut ciphertext = vec![0_u8; plaintext.len() + cipher.block_size()];
+        let mut written = crypter.update(&plaintext, &mut ciphertext).unwrap();
+        written += crypter.finalize(&mut ciphertext[written..]).unwrap();
+        ciphertext.truncate(written);
+        let mut tag = [0_u8; TAG_SIZE];
+        crypter.get_tag(&mut tag).unwrap();
+        let mut file = [header, ciphertext, tag.to_vec()].concat();
+
+        fs::write(&encrypted, &file).unwrap();
+        application::decrypt(&encrypted, &output, &private_key, || unreachable!()).unwrap();
+        assert_eq!(fs::read(&output).unwrap(), plaintext, "cipher {cipher_id}");
+
+        *file.last_mut().unwrap() ^= 1;
+        fs::write(&encrypted, &file).unwrap();
+        let error =
+            application::decrypt(&encrypted, &output, &private_key, || unreachable!()).unwrap_err();
+        assert!(matches!(error, AppError::AuthenticationFailed));
+        assert_eq!(fs::read(&output).unwrap(), plaintext);
+    }
 }

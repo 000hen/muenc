@@ -7,7 +7,9 @@ memory and versioned algorithm metadata.
   X25519 + ML-KEM-768 with HKDF-SHA256. Data ciphers: AES-256-GCM and
   ChaCha20-Poly1305. Any key type works with either cipher.
 - Selects the key type from the public key and decryption from the file header.
-- Reads the original unversioned RSA/AES format.
+- Encrypts in independently authenticated 1 MiB chunks across all CPU cores.
+- Reads files from earlier releases: version-1 single-stream files and the
+  original unversioned RSA/AES format.
 - Authenticates before publishing plaintext, including stdout, and uses
   temporary files to preserve existing outputs on failure.
 

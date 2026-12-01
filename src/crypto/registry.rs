@@ -101,7 +101,7 @@ fn key_establishment_for_public_key(
 pub fn method_for_header(header: &FileHeader) -> Result<DecryptionMethod> {
     match header {
         FileHeader::Legacy => Ok(DecryptionMethod::Legacy),
-        FileHeader::Version1(header) => method_for_details(header.details),
+        FileHeader::Versioned(header) => method_for_details(header.details),
     }
 }
 

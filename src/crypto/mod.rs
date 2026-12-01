@@ -12,14 +12,15 @@ use openssl::cipher::CipherRef;
 use crate::{Result, file_format::FileHeader};
 
 pub use key_utils::is_encrypted_pem;
-pub use openssl_stream::{StreamDecryptor, StreamEncryptor};
+pub use openssl_stream::{ChunkCipher, StreamDecryptor};
 pub use registry::{CipherAlgorithm, KeyAlgorithm, method_for_header, prepare_encryption};
-pub use session::{DecryptionSession, EncryptionSession};
+pub use session::{DecryptionSession, Decryptor, EncryptionSession};
 
 pub const DATA_KEY_SIZE: usize = 32;
 /// Shared by every data cipher, so key schemes and ciphers combine freely.
 pub(crate) const NONCE_SIZE: usize = 12;
 pub(crate) const TAG_SIZE: usize = 16;
+pub(crate) const CHUNK_SIZE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub struct AlgorithmDetails {

@@ -6,13 +6,14 @@ use crate::{
 };
 
 use super::{
-    AlgorithmDetails, DataCipher, KeyEstablishment, NONCE_SIZE, StreamDecryptor, StreamEncryptor,
-    TAG_SIZE,
+    AlgorithmDetails, CHUNK_SIZE, ChunkCipher, DataCipher, KeyEstablishment, NONCE_SIZE,
+    StreamDecryptor, TAG_SIZE,
 };
 
 pub struct EncryptionSession {
     pub header: Vec<u8>,
-    pub encryptor: StreamEncryptor,
+    pub cipher: ChunkCipher,
+    pub chunk_size: usize,
     pub tag_size: usize,
 }
 
@@ -35,20 +36,34 @@ impl EncryptionSession {
             &encapsulation.key_material,
             &nonce,
             TAG_SIZE,
+            CHUNK_SIZE,
         );
-        let cipher = cipher.openssl_cipher();
-        let mut encryptor = StreamEncryptor::new(cipher, &encapsulation.data_key, &nonce)?;
-        encryptor.authenticate_header(&header)?;
         Ok(Self {
+            cipher: ChunkCipher::new(
+                cipher.openssl_cipher(),
+                encapsulation.data_key,
+                nonce.to_vec(),
+                header.clone(),
+            ),
             header,
-            encryptor,
+            chunk_size: CHUNK_SIZE,
             tag_size: TAG_SIZE,
         })
     }
 }
 
+pub enum Decryptor {
+    /// Version-1 and legacy files: one AEAD stream with a trailing tag.
+    Stream(StreamDecryptor),
+    /// Current files: independently authenticated chunks of `chunk_size` plaintext bytes.
+    Chunked {
+        cipher: ChunkCipher,
+        chunk_size: usize,
+    },
+}
+
 pub struct DecryptionSession {
-    pub decryptor: StreamDecryptor,
+    pub decryptor: Decryptor,
     pub tag_size: usize,
     pub header_size: usize,
 }
@@ -65,12 +80,27 @@ impl DecryptionSession {
         let data_key =
             key_establishment.decapsulate(private_key_pem, passphrase, &header.key_material)?;
         let cipher = cipher.openssl_cipher();
-        let mut decryptor = StreamDecryptor::new(cipher, &data_key, &header.nonce)?;
-        decryptor.authenticate_header(&header.authenticated_bytes)?;
+        let header_size = header.authenticated_bytes.len();
+        let decryptor = match header.chunk_size {
+            Some(chunk_size) => Decryptor::Chunked {
+                cipher: ChunkCipher::new(
+                    cipher,
+                    data_key,
+                    header.nonce,
+                    header.authenticated_bytes,
+                ),
+                chunk_size,
+            },
+            None => {
+                let mut decryptor = StreamDecryptor::new(cipher, &data_key, &header.nonce)?;
+                decryptor.authenticate_header(&header.authenticated_bytes)?;
+                Decryptor::Stream(decryptor)
+            }
+        };
         Ok(Self {
             decryptor,
             tag_size: header.tag_size,
-            header_size: header.authenticated_bytes.len(),
+            header_size,
         })
     }
 }
