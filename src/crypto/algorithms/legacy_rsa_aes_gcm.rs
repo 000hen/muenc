@@ -1,47 +1,43 @@
 use std::io::Read;
 
-use openssl::{pkey::Id, rsa::Padding, symm::Cipher};
+use openssl::{cipher::Cipher, pkey::Id, rsa::Padding};
 
 use crate::{
-    AppError, Result,
-    file_format::{LEGACY_MAGIC, LEGACY_NONCE_SIZE, LEGACY_TAG_SIZE, read_format_exact},
+    error::{AppError, Result, crypto_error},
+    file_format::{LEGACY_NONCE_SIZE, PREAMBLE_SIZE, read_field},
 };
 
-use super::super::{
-    DATA_KEY_SIZE, DecryptionSession, Decryptor, StreamDecryptor, key_utils::load_private_key,
+use super::{
+    super::{DecryptionSession, Decryptor, Secret, StreamDecryptor, key_utils::load_private_key},
+    rsa_oaep::{KEY_NAME, checked_data_key},
 };
 
-/// Decrypt-only support for files written before the versioned header existed.
+/// Decrypt-only support for RSA-OAEP (SHA-1) + AES-256-GCM files written before the versioned
+/// header existed.
 pub(crate) fn prepare_decryption(
     reader: &mut dyn Read,
     private_key_pem: &[u8],
     passphrase: Option<&[u8]>,
 ) -> Result<DecryptionSession> {
-    let private_key = load_private_key(private_key_pem, passphrase, Id::RSA, "RSA")?;
+    let private_key = load_private_key(private_key_pem, passphrase, Id::RSA, KEY_NAME)?;
     let rsa = private_key
         .rsa()
-        .map_err(|error| AppError::crypto("reading the RSA private key", error))?;
-    let mut key_material = vec![0; rsa.size() as usize];
-    read_format_exact(
-        reader,
-        &mut key_material,
-        "missing or incomplete wrapped data key",
-    )?;
-    let mut nonce = vec![0; LEGACY_NONCE_SIZE];
-    read_format_exact(reader, &mut nonce, "missing or incomplete encryption nonce")?;
-    let mut data_key = vec![0; rsa.size() as usize];
+        .map_err(crypto_error("reading the RSA private key"))?;
+    let key_material = read_field(reader, rsa.size() as usize, "wrapped data key")?;
+    let nonce = read_field(reader, LEGACY_NONCE_SIZE, "encryption nonce")?;
+    let mut data_key = Secret::new(vec![0; rsa.size() as usize]);
     let written = rsa
         .private_decrypt(&key_material, &mut data_key, Padding::PKCS1_OAEP)
         .map_err(|_| AppError::AuthenticationFailed)?;
     data_key.truncate(written);
-    if data_key.len() != DATA_KEY_SIZE {
-        return Err(AppError::AuthenticationFailed);
-    }
-    let cipher = Cipher::aes_256_gcm();
+    let data_key = checked_data_key(data_key)?;
     Ok(DecryptionSession {
-        decryptor: Decryptor::Stream(StreamDecryptor::new(cipher, &data_key, &nonce)?),
-        block_size: cipher.block_size(),
-        tag_size: LEGACY_TAG_SIZE,
-        header_size: LEGACY_MAGIC.len() + key_material.len() + nonce.len(),
+        decryptor: Decryptor::Stream(StreamDecryptor::new(
+            Cipher::aes_256_gcm(),
+            &data_key,
+            &nonce,
+            &[],
+        )?),
+        header_size: PREAMBLE_SIZE + key_material.len() + nonce.len(),
     })
 }

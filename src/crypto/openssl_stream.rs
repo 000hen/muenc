@@ -1,126 +1,117 @@
-use openssl::symm::{Cipher, Crypter, Mode};
+use openssl::{
+    cipher::CipherRef,
+    cipher_ctx::{CipherCtx, CipherCtxRef},
+};
 
-use crate::{AppError, Result, crypto::TAG_SIZE};
+use crate::error::{AppError, Result, crypto_error};
+
+use super::{Secret, TAG_SIZE};
 
 /// Seals chunks independently; each nonce binds the chunk index and whether it is the last.
 pub struct ChunkCipher {
-    cipher: Cipher,
-    data_key: Vec<u8>,
+    cipher: &'static CipherRef,
+    key: Secret,
     nonce: Vec<u8>,
-    header: Vec<u8>,
+    aad: Vec<u8>,
 }
 
 impl ChunkCipher {
-    pub(crate) fn new(cipher: Cipher, data_key: Vec<u8>, nonce: Vec<u8>, header: Vec<u8>) -> Self {
+    pub fn new(cipher: &'static CipherRef, key: Secret, nonce: Vec<u8>, aad: Vec<u8>) -> Self {
         Self {
             cipher,
-            data_key,
+            key,
             nonce,
-            header,
+            aad,
         }
     }
 
-    /// Replaces `sealed` with the ciphertext followed by its authentication tag.
-    pub fn seal(
-        &self,
-        index: u64,
-        last: bool,
-        plaintext: &[u8],
-        sealed: &mut Vec<u8>,
-    ) -> Result<()> {
-        let mut crypter = self.crypter(Mode::Encrypt, index, last)?;
-        sealed.resize(plaintext.len() + self.cipher.block_size() + TAG_SIZE, 0);
-        let length = crypter
-            .update(plaintext, sealed)
-            .and_then(|count| Ok(count + crypter.finalize(&mut sealed[count..])?))
-            .and_then(|length| {
-                crypter
-                    .get_tag(&mut sealed[length..length + TAG_SIZE])
-                    .map(|()| length + TAG_SIZE)
-            })
-            .map_err(|error| AppError::crypto("encrypting file data", error))?;
-        sealed.truncate(length);
-        Ok(())
-    }
-
-    /// Replaces `plaintext` with the authenticated contents of `sealed`.
-    pub fn open(
-        &self,
-        index: u64,
-        last: bool,
-        sealed: &[u8],
-        plaintext: &mut Vec<u8>,
-    ) -> Result<()> {
-        let ciphertext_size = sealed.len().checked_sub(TAG_SIZE).ok_or_else(|| {
-            AppError::InvalidFormat("missing or incomplete authentication tag".into())
-        })?;
-        let (ciphertext, tag) = sealed.split_at(ciphertext_size);
-        let mut crypter = self.crypter(Mode::Decrypt, index, last)?;
-        plaintext.resize(ciphertext_size + self.cipher.block_size(), 0);
-        let count = crypter
-            .update(ciphertext, plaintext)
-            .and_then(|count| crypter.set_tag(tag).map(|()| count))
-            .map_err(|error| AppError::crypto("decrypting file data", error))?;
-        let length = count
-            + crypter
-                .finalize(&mut plaintext[count..])
-                .map_err(|_| AppError::AuthenticationFailed)?;
-        plaintext.truncate(length);
-        Ok(())
-    }
-
-    fn crypter(&self, mode: Mode, index: u64, last: bool) -> Result<Crypter> {
-        Crypter::new(
-            self.cipher,
-            mode,
-            &self.data_key,
-            Some(&self.chunk_nonce(index, last)),
-        )
-        .and_then(|mut crypter| crypter.aad_update(&self.header).map(|()| crypter))
-        .map_err(|error| AppError::crypto("initializing the chunk cipher", error))
-    }
-
-    fn chunk_nonce(&self, index: u64, last: bool) -> Vec<u8> {
+    /// Seals `buffer` in place and appends its tag, or authenticates it and strips the tag.
+    pub fn apply(&self, seal: bool, index: u64, last: bool, buffer: &mut Vec<u8>) -> Result<()> {
         let mut nonce = self.nonce.clone();
-        let index_bytes = nonce.len() - 9..nonce.len() - 1;
-        for (byte, index_byte) in nonce[index_bytes].iter_mut().zip(index.to_be_bytes()) {
-            *byte ^= index_byte;
+        let end = nonce.len() - 1;
+        for (byte, mask) in nonce[end - 8..].iter_mut().zip(index.to_be_bytes()) {
+            *byte ^= mask;
         }
-        *nonce.last_mut().expect("nonce is not empty") ^= u8::from(last);
-        nonce
+        nonce[end] ^= u8::from(last);
+        let length = match seal {
+            true => buffer.len(),
+            false => buffer.len().checked_sub(TAG_SIZE).ok_or_else(|| {
+                AppError::InvalidFormat("missing or incomplete authentication tag".into())
+            })?,
+        };
+        let mut context = cipher_context(self.cipher, &self.key, &nonce, &self.aad, seal)?;
+        context
+            .cipher_update_inplace(&mut buffer[..length], length)
+            .map_err(crypto_error("processing file data"))?;
+        if seal {
+            context
+                .cipher_final(&mut [])
+                .map_err(crypto_error("encrypting file data"))?;
+            buffer.resize(length + TAG_SIZE, 0);
+            context
+                .tag(&mut buffer[length..])
+                .map_err(crypto_error("encrypting file data"))?;
+        } else {
+            let tag = buffer.split_off(length);
+            verify_tag(context, &tag)?;
+        }
+        Ok(())
     }
 }
 
-pub struct StreamDecryptor(Crypter);
+/// Decrypts one AEAD stream whose tag is verified only after all ciphertext has been processed.
+pub struct StreamDecryptor(CipherCtx);
 
 impl StreamDecryptor {
-    pub(crate) fn new(cipher: Cipher, data_key: &[u8], nonce: &[u8]) -> Result<Self> {
-        Crypter::new(cipher, Mode::Decrypt, data_key, Some(nonce))
-            .map(Self)
-            .map_err(|error| AppError::crypto("initializing file decryption", error))
+    pub(super) fn new(cipher: &CipherRef, key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Self> {
+        cipher_context(cipher, key, nonce, aad, false).map(Self)
     }
 
-    pub(crate) fn authenticate_header(&mut self, header: &[u8]) -> Result<()> {
+    pub fn update(&mut self, buffer: &mut [u8]) -> Result<()> {
+        let length = buffer.len();
         self.0
-            .aad_update(header)
-            .map_err(|error| AppError::crypto("authenticating the encrypted-file header", error))
+            .cipher_update_inplace(buffer, length)
+            .map_err(crypto_error("decrypting file data"))?;
+        Ok(())
     }
 
-    pub fn update(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize> {
-        self.0
-            .update(input, output)
-            .map_err(|error| AppError::crypto("decrypting file data", error))
+    pub fn finish(self, tag: &[u8]) -> Result<()> {
+        verify_tag(self.0, tag)
     }
+}
 
-    pub fn set_authentication_tag(&mut self, tag: &[u8]) -> Result<()> {
-        self.0
-            .set_tag(tag)
-            .map_err(|error| AppError::crypto("setting the authentication tag", error))
-    }
+/// An AEAD context with `aad` already absorbed.
+fn cipher_context(
+    cipher: &CipherRef,
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    seal: bool,
+) -> Result<CipherCtx> {
+    let init = match seal {
+        true => CipherCtxRef::encrypt_init,
+        false => CipherCtxRef::decrypt_init,
+    };
+    let mut context = CipherCtx::new().map_err(crypto_error("initializing the data cipher"))?;
+    init(&mut context, Some(cipher), None, None)
+        .and_then(|()| context.set_iv_length(nonce.len()))
+        .and_then(|()| init(&mut context, None, Some(key), Some(nonce)))
+        .and_then(|()| context.cipher_update(aad, None).map(drop))
+        .map_err(crypto_error("initializing the data cipher"))?;
+    Ok(context)
+}
 
-    pub fn finalize(&mut self, output: &mut [u8]) -> Result<usize> {
-        self.0
-            .finalize(output)
-            .map_err(|_| AppError::AuthenticationFailed)
+fn verify_tag(mut context: CipherCtx, tag: &[u8]) -> Result<()> {
+    if tag.len() != TAG_SIZE {
+        return Err(AppError::InvalidFormat(
+            "missing or incomplete authentication tag".into(),
+        ));
     }
+    context
+        .set_tag(tag)
+        .map_err(crypto_error("setting the authentication tag"))?;
+    context
+        .cipher_final(&mut [])
+        .map_err(|_| AppError::AuthenticationFailed)?;
+    Ok(())
 }
