@@ -1,15 +1,18 @@
-use std::path::PathBuf;
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use clap::{Parser, Subcommand};
+use zeroize::Zeroizing;
 
 use crate::{
-    AppError, Result,
-    application::{
-        self, default_decrypted_path, default_encrypted_path, default_key_directory,
-        default_private_key_path, default_public_key_path, keypair_exists,
-    },
+    application::{self, PRIVATE_KEY_FILE, PUBLIC_KEY_FILE, keypair_exists},
     crypto::{CipherAlgorithm, KeyAlgorithm},
+    error::{AppError, Result},
 };
+
+const DEFAULT_KEY_DIRECTORY: &str = ".muenc";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -32,7 +35,7 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Key type for the generated key pair; the data cipher is chosen at encryption.
-        #[arg(short, long, value_enum, default_value_t = KeyAlgorithm::Rsa)]
+        #[arg(short, long, value_enum, default_value = "rsa")]
         algorithm: KeyAlgorithm,
         /// Replace an existing public/private key pair.
         #[arg(long)]
@@ -68,23 +71,25 @@ enum Command {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
-
-    match cli.command {
+    match Cli::parse().command {
         Command::Generate {
             output,
             algorithm,
             force,
         } => {
             let output = output.map_or_else(default_key_directory, Ok)?;
-            if authorize_keypair_replacement(&output, force)? {
+            if keypair_exists(&output, force)? {
                 eprintln!(
                     "warning: existing keys in {} will be overwritten; files encrypted with the old private key may become unrecoverable",
                     output.display()
                 );
             }
             let passphrase = prompt_new_passphrase()?;
-            application::generate_keypair(&output, passphrase.as_deref(), algorithm)?;
+            application::generate_keypair(
+                &output,
+                passphrase.as_deref().map(String::as_bytes),
+                algorithm,
+            )?;
             eprintln!(
                 "{} key pair saved to {}",
                 algorithm.key_establishment().name(),
@@ -98,48 +103,60 @@ pub fn run() -> Result<()> {
             key,
             cipher,
         } => {
-            let key = key.map_or_else(default_public_key_path, Ok)?;
+            let key = key.map_or_else(|| default_key_path(PUBLIC_KEY_FILE), Ok)?;
             let output = output.unwrap_or_else(|| default_encrypted_path(&input));
             application::encrypt(&input, &output, &key, cipher)?;
             eprintln!("Encrypted file saved to {}", output.display());
         }
         Command::Decrypt { input, output, key } => {
-            let key = key.map_or_else(default_private_key_path, Ok)?;
+            let key = key.map_or_else(|| default_key_path(PRIVATE_KEY_FILE), Ok)?;
             let output = output.unwrap_or_else(|| default_decrypted_path(&input));
-            application::decrypt(&input, &output, &key, prompt_existing_passphrase)?;
+            application::decrypt(&input, &output, &key, || {
+                prompt("Private-key passphrase: ")
+                    .map(|passphrase| Zeroizing::new(passphrase.as_bytes().to_vec()))
+            })?;
             eprintln!("Decrypted file saved to {}", output.display());
         }
     }
     Ok(())
 }
 
-fn authorize_keypair_replacement(output: &std::path::Path, force: bool) -> Result<bool> {
-    let exists = keypair_exists(output);
-    if exists && !force {
-        return Err(AppError::KeypairAlreadyExists(output.to_path_buf()));
-    }
-    Ok(exists)
+fn prompt(message: &str) -> Result<Zeroizing<String>> {
+    rpassword::prompt_password(message)
+        .map(Zeroizing::new)
+        .map_err(AppError::PassphraseInput)
 }
 
-fn prompt_new_passphrase() -> Result<Option<Vec<u8>>> {
-    let passphrase =
-        rpassword::prompt_password("Private-key passphrase (leave blank for no passphrase): ")
-            .map_err(AppError::PassphraseInput)?;
+fn prompt_new_passphrase() -> Result<Option<Zeroizing<String>>> {
+    let passphrase = prompt("Private-key passphrase (leave blank for no passphrase): ")?;
     if passphrase.is_empty() {
         return Ok(None);
     }
-    let confirmation =
-        rpassword::prompt_password("Confirm passphrase: ").map_err(AppError::PassphraseInput)?;
-    if passphrase != confirmation {
+    if *prompt("Confirm passphrase: ")? != *passphrase {
         return Err(AppError::PassphraseMismatch);
     }
-    Ok(Some(passphrase.into_bytes()))
+    Ok(Some(passphrase))
 }
 
-fn prompt_existing_passphrase() -> Result<Vec<u8>> {
-    rpassword::prompt_password("Private-key passphrase: ")
-        .map(String::into_bytes)
-        .map_err(AppError::PassphraseInput)
+fn default_key_directory() -> Result<PathBuf> {
+    env::home_dir()
+        .map(|home| home.join(DEFAULT_KEY_DIRECTORY))
+        .ok_or(AppError::HomeDirectoryUnavailable)
+}
+
+fn default_key_path(file_name: &str) -> Result<PathBuf> {
+    Ok(default_key_directory()?.join(file_name))
+}
+
+fn default_encrypted_path(input: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.enc", input.display()))
+}
+
+fn default_decrypted_path(input: &Path) -> PathBuf {
+    match input.to_string_lossy().strip_suffix(".enc") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(format!("{}.dec", input.display())),
+    }
 }
 
 #[cfg(test)]
@@ -147,113 +164,74 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+    use crate::io::is_stdio;
 
-    fn generate_algorithm(args: &[&str]) -> KeyAlgorithm {
-        let cli = Cli::try_parse_from([&["muenc", "generate"], args].concat()).unwrap();
-        let Command::Generate { algorithm, .. } = cli.command else {
-            panic!("expected the generate command");
-        };
-        algorithm
+    #[test]
+    fn default_paths_keep_the_original_suffix_rules() {
+        assert_eq!(
+            default_encrypted_path(Path::new("a/report.txt")),
+            PathBuf::from("a/report.txt.enc")
+        );
+        assert_eq!(
+            default_decrypted_path(Path::new("archive.enc.enc")),
+            PathBuf::from("archive.enc")
+        );
+        assert_eq!(
+            default_decrypted_path(Path::new("archive.bin")),
+            PathBuf::from("archive.bin.dec")
+        );
+        assert!(is_stdio(Path::new("STDIO")) && is_stdio(Path::new("-")));
     }
 
     #[test]
-    fn generate_selects_only_the_key_type() {
-        assert_eq!(generate_algorithm(&[]), KeyAlgorithm::Rsa);
-        for (value, expected) in [
-            ("rsa", KeyAlgorithm::Rsa),
-            ("x25519", KeyAlgorithm::X25519),
-            ("x25519-mlkem768", KeyAlgorithm::X25519MlKem768),
-        ] {
-            assert_eq!(generate_algorithm(&["--algorithm", value]), expected);
-        }
-    }
-
-    #[test]
-    fn generate_accepts_the_former_combined_algorithm_names() {
-        for (value, expected) in [
-            ("rsa-aes-256-gcm", KeyAlgorithm::Rsa),
-            ("x25519-chacha20-poly1305", KeyAlgorithm::X25519),
+    fn command_line_keeps_names_aliases_and_refuses_passphrases() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["muenc"], args].concat());
+        let algorithm =
+            |args: &[&str]| match parse(&[&["generate"], args].concat()).unwrap().command {
+                Command::Generate { algorithm, .. } => algorithm,
+                _ => unreachable!(),
+            };
+        assert_eq!(algorithm(&[]), KeyAlgorithm::Rsa);
+        for (names, expected) in [
+            (["rsa", "rsa-aes-256-gcm"], KeyAlgorithm::Rsa),
+            (["x25519", "x25519-chacha20-poly1305"], KeyAlgorithm::X25519),
             (
-                "x25519-mlkem768-chacha20-poly1305",
+                ["x25519-mlkem768", "x25519-mlkem768-chacha20-poly1305"],
                 KeyAlgorithm::X25519MlKem768,
             ),
         ] {
-            assert_eq!(generate_algorithm(&["-a", value]), expected);
+            for name in names {
+                assert_eq!(algorithm(&["-a", name]), expected);
+            }
         }
-    }
-
-    fn encrypt_cipher(args: &[&str]) -> Option<CipherAlgorithm> {
-        let cli =
-            Cli::try_parse_from([&["muenc", "encrypt", "--input", "data.bin"], args].concat())
-                .unwrap();
-        let Command::Encrypt { cipher, .. } = cli.command else {
-            panic!("expected the encrypt command");
+        let cipher = |args: &[&str]| match parse(&[&["encrypt", "-i", "data"], args].concat())
+            .unwrap()
+            .command
+        {
+            Command::Encrypt { cipher, .. } => cipher,
+            _ => unreachable!(),
         };
-        cipher
-    }
-
-    #[test]
-    fn encrypt_cipher_is_optional_and_selectable() {
-        assert_eq!(encrypt_cipher(&[]), None);
+        assert_eq!(cipher(&[]), None);
         assert_eq!(
-            encrypt_cipher(&["--cipher", "aes-256-gcm"]),
+            cipher(&["-c", "aes-256-gcm"]),
             Some(CipherAlgorithm::Aes256Gcm)
         );
         assert_eq!(
-            encrypt_cipher(&["-c", "chacha20-poly1305"]),
+            cipher(&["--cipher", "chacha20-poly1305"]),
             Some(CipherAlgorithm::ChaCha20Poly1305)
         );
-        let error = Cli::try_parse_from([
-            "muenc",
-            "encrypt",
-            "--input",
-            "data.bin",
-            "--cipher",
-            "aes-128-cbc",
-        ])
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidValue);
-    }
-
-    #[test]
-    fn generate_rejects_passphrases_on_the_command_line() {
-        let error = Cli::try_parse_from(["muenc", "generate", "--passphrase", "leaked-secret"])
-            .unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
-    }
-
-    #[test]
-    fn existing_keys_require_explicit_overwrite_authorization() {
-        let directory =
-            std::env::temp_dir().join(format!("muenc-cli-overwrite-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("public_key.pem"), b"existing key").unwrap();
-
-        assert!(matches!(
-            authorize_keypair_replacement(&directory, false),
-            Err(AppError::KeypairAlreadyExists(path)) if path == directory
-        ));
-        assert!(authorize_keypair_replacement(&directory, true).unwrap());
-
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn decrypt_rejects_passphrases_on_the_command_line() {
-        let error = Cli::try_parse_from([
-            "muenc",
-            "decrypt",
-            "--input",
-            "data.enc",
-            "--key",
-            "private.pem",
-            "--passphrase",
-            "leaked-secret",
-        ])
-        .unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        let kind = |args: &[&str]| parse(args).unwrap_err().kind();
+        assert_eq!(
+            kind(&["encrypt", "-i", "data", "-c", "aes-128-cbc"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(
+            kind(&["generate", "--passphrase", "leak"]),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            kind(&["decrypt", "-i", "data", "--passphrase", "leak"]),
+            ErrorKind::UnknownArgument
+        );
     }
 }

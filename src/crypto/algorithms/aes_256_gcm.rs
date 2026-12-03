@@ -1,4 +1,4 @@
-use openssl::symm::Cipher;
+use openssl::cipher::{Cipher, CipherRef};
 
 use super::super::DataCipher;
 
@@ -11,11 +11,7 @@ impl DataCipher for Aes256Gcm {
         DATA_CIPHER_ID
     }
 
-    fn name(&self) -> &'static str {
-        "AES-256-GCM"
-    }
-
-    fn openssl_cipher(&self) -> Cipher {
+    fn openssl_cipher(&self) -> &'static CipherRef {
         Cipher::aes_256_gcm()
     }
 }

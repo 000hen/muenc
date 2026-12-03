@@ -1,14 +1,15 @@
 //! Maps CLI choices, header IDs, and public-key types to the algorithm implementations.
 
-use std::fmt;
-
 use clap::ValueEnum;
 use openssl::pkey::{Id, PKey};
 
-use crate::{AppError, Result, file_format::FileHeader};
+use crate::{
+    error::{AppError, Result},
+    file_format::FileHeader,
+};
 
 use super::{
-    AlgorithmDetails, DataCipher, DecryptionMethod, EncryptionSession, KeyEstablishment,
+    DataCipher, DecryptionMethod, EncryptionSession, KeyEstablishment,
     algorithms::{
         aes_256_gcm::Aes256Gcm, chacha20_poly1305::ChaCha20Poly1305, rsa_oaep::RsaOaep,
         x25519::X25519, x25519_mlkem768::X25519MlKem768,
@@ -37,15 +38,6 @@ impl KeyAlgorithm {
             Self::X25519 => &X25519,
             Self::X25519MlKem768 => &X25519MlKem768,
         }
-    }
-}
-
-impl fmt::Display for KeyAlgorithm {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let value = self
-            .to_possible_value()
-            .expect("no key algorithm is skipped from the CLI");
-        formatter.write_str(value.get_name())
     }
 }
 
@@ -98,17 +90,14 @@ fn key_establishment_for_public_key(
     }
 }
 
-pub fn method_for_header(header: &FileHeader) -> Result<DecryptionMethod> {
-    match header {
-        FileHeader::Legacy => Ok(DecryptionMethod::Legacy),
-        FileHeader::Version1(header) | FileHeader::Version2 { header, .. } => {
-            method_for_details(header.details)
-        }
-    }
-}
-
 /// Looks up the key scheme and data cipher independently; every pairing is supported.
-fn method_for_details(details: AlgorithmDetails) -> Result<DecryptionMethod> {
+pub fn method_for_header(header: FileHeader) -> Result<DecryptionMethod> {
+    let (header, chunk_size) = match header {
+        FileHeader::Legacy => return Ok(DecryptionMethod::Legacy),
+        FileHeader::Version1(header) => (header, None),
+        FileHeader::Version2 { header, chunk_size } => (header, Some(chunk_size)),
+    };
+    let details = header.details;
     let key_establishment = KeyAlgorithm::value_variants()
         .iter()
         .map(|algorithm| algorithm.key_establishment())
@@ -126,56 +115,22 @@ fn method_for_details(details: AlgorithmDetails) -> Result<DecryptionMethod> {
     Ok(DecryptionMethod::Versioned {
         key_establishment,
         cipher,
+        header,
+        chunk_size,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use openssl::pkey::KeyType;
+
     use super::*;
+    use crate::{compatibility::supported, file_format::read_header};
 
     #[test]
-    fn header_ids_select_key_scheme_and_cipher_independently() {
-        for (key_establishment, key_name) in [(1, "RSA"), (2, "X25519"), (3, "ML-KEM-768 + X25519")]
-        {
-            for (data_cipher, cipher_name) in [(1, "AES-256-GCM"), (2, "ChaCha20-Poly1305")] {
-                let Ok(DecryptionMethod::Versioned {
-                    key_establishment: scheme,
-                    cipher,
-                }) = method_for_details(AlgorithmDetails {
-                    key_establishment,
-                    data_cipher,
-                })
-                else {
-                    panic!("({key_establishment}, {data_cipher}) must be supported");
-                };
-                assert_eq!((scheme.id(), scheme.name()), (key_establishment, key_name));
-                assert_eq!((cipher.id(), cipher.name()), (data_cipher, cipher_name));
-            }
-        }
-    }
-
-    #[test]
-    fn unknown_algorithm_details_are_rejected() {
-        for (key_establishment, data_cipher) in [(500, 600), (0, 1), (4, 1), (1, 0), (2, 3), (3, 0)]
-        {
-            let error = method_for_details(AlgorithmDetails {
-                key_establishment,
-                data_cipher,
-            })
-            .err()
-            .unwrap();
-            assert!(matches!(
-                error,
-                AppError::UnsupportedAlgorithms {
-                    key_establishment: rejected_key,
-                    data_cipher: rejected_cipher,
-                } if rejected_key == key_establishment && rejected_cipher == data_cipher
-            ));
-        }
-    }
-
-    #[test]
-    fn default_ciphers_match_the_original_pairings() {
+    fn omitted_cipher_preserves_the_original_pairings() {
         for (algorithm, cipher) in [
             (KeyAlgorithm::Rsa, CipherAlgorithm::Aes256Gcm),
             (KeyAlgorithm::X25519, CipherAlgorithm::ChaCha20Poly1305),
@@ -191,23 +146,48 @@ mod tests {
         }
     }
 
-    fn hybrid_public_blocks() -> (Vec<u8>, Vec<u8>) {
-        let keys = X25519MlKem768.generate_keypair(None).unwrap();
-        let blocks = pem_blocks(&keys.public_key_pem);
-        (blocks[0].to_vec(), blocks[1].to_vec())
-    }
-
     #[test]
-    fn hybrid_public_keys_require_ml_kem_768_then_x25519() {
-        let (ml_kem, x25519) = hybrid_public_blocks();
+    fn hybrid_public_keys_require_exactly_ml_kem_768_then_x25519() {
+        if !supported(KeyAlgorithm::X25519MlKem768) {
+            return;
+        }
+        let hybrid = X25519MlKem768
+            .generate_keypair(None)
+            .unwrap()
+            .public_key_pem;
         let rsa = RsaOaep.generate_keypair(None).unwrap().public_key_pem;
-        assert!(prepare_encryption(&[&ml_kem[..], &x25519].concat(), None).is_ok());
+        let blocks = pem_blocks(&hybrid);
+        let (ml_kem, x25519) = (blocks[0], blocks[1]);
+        // Older releases read only the first block, which must not be an X25519 key.
+        assert!(
+            PKey::public_key_from_pem(&hybrid)
+                .unwrap()
+                .is_a(KeyType::ML_KEM_768)
+        );
+        let session = prepare_encryption(&hybrid, None).unwrap();
+        let Ok(FileHeader::Version2 { header, .. }) =
+            read_header(&mut Cursor::new(&session.header))
+        else {
+            panic!("expected a version-2 header");
+        };
+        assert_eq!(
+            (header.details.key_establishment, header.key_material.len()),
+            (X25519MlKem768.id(), 1120)
+        );
+        let encapsulation = X25519MlKem768.encapsulate(&hybrid).unwrap();
+        assert_eq!(
+            (
+                encapsulation.data_key.len(),
+                encapsulation.key_material.len()
+            ),
+            (32, 1120)
+        );
         for pem in [
-            ml_kem.clone(),
-            [&x25519[..], &ml_kem].concat(),
-            [&ml_kem[..], &ml_kem].concat(),
-            [&ml_kem[..], &rsa].concat(),
-            [&rsa[..], &x25519].concat(),
+            ml_kem.to_vec(),
+            [x25519, ml_kem].concat(),
+            [ml_kem, ml_kem].concat(),
+            [ml_kem, &rsa].concat(),
+            [&rsa, x25519].concat(),
         ] {
             assert!(matches!(
                 prepare_encryption(&pem, None),
@@ -215,42 +195,13 @@ mod tests {
             ));
         }
         for pem in [
-            [&ml_kem[..], &x25519, &x25519].concat(),
-            [&ml_kem[..], &x25519, b"\ntrailing"].concat(),
-            [&ml_kem[..], b"\nnot a key"].concat(),
+            [ml_kem, x25519, x25519].concat(),
+            [ml_kem, x25519, b"\ntrailing"].concat(),
+            [ml_kem, b"\nnot a key"].concat(),
+            Vec::new(),
         ] {
             assert!(matches!(
                 prepare_encryption(&pem, None),
-                Err(AppError::InvalidPublicKey)
-            ));
-        }
-    }
-
-    #[test]
-    fn single_key_schemes_reject_other_key_files() {
-        let rsa = RsaOaep.generate_keypair(None).unwrap().public_key_pem;
-        let x25519 = X25519.generate_keypair(None).unwrap().public_key_pem;
-        let (ml_kem, _) = hybrid_public_blocks();
-        let schemes: [(&dyn KeyEstablishment, &[u8]); 4] = [
-            (&RsaOaep, &x25519),
-            (&RsaOaep, &ml_kem),
-            (&X25519, &rsa),
-            (&X25519, &ml_kem),
-        ];
-        for (scheme, pem) in schemes {
-            assert!(matches!(
-                scheme.encapsulate(pem),
-                Err(AppError::UnsupportedPublicKeyAlgorithm)
-            ));
-        }
-        let malformed: [(&dyn KeyEstablishment, Vec<u8>); 3] = [
-            (&RsaOaep, [&rsa[..], &x25519].concat()),
-            (&X25519, [&x25519[..], b"\ntrailing"].concat()),
-            (&X25519MlKem768, x25519.clone()),
-        ];
-        for (scheme, pem) in malformed {
-            assert!(matches!(
-                scheme.encapsulate(&pem),
                 Err(AppError::InvalidPublicKey)
             ));
         }

@@ -6,10 +6,9 @@ use std::{
 pub struct Progress {
     label: &'static str,
     total: Option<u64>,
-    processed: u64,
-    last_draw: Instant,
+    done: u64,
+    drawn: Instant,
     terminal: bool,
-    active: bool,
 }
 
 impl Progress {
@@ -17,83 +16,56 @@ impl Progress {
         let progress = Self {
             label,
             total,
-            processed: 0,
-            last_draw: Instant::now(),
+            done: 0,
+            drawn: Instant::now(),
             terminal: io::stderr().is_terminal(),
-            active: true,
         };
         progress.draw();
         progress
     }
 
     pub fn advance(&mut self, amount: usize) {
-        self.processed += amount as u64;
-        if self.last_draw.elapsed() >= Duration::from_millis(200) {
+        self.done += amount as u64;
+        if self.drawn.elapsed() >= Duration::from_millis(200) {
             self.draw();
-            self.last_draw = Instant::now();
+            self.drawn = Instant::now();
         }
     }
 
-    pub fn finish(mut self) {
+    pub fn finish(self) {
         self.draw();
-        let stderr = io::stderr();
-        let mut stderr = stderr.lock();
-        let _ = writeln!(stderr);
-        if self.terminal {
-            let _ = write_osc_progress(&mut stderr, 0, 0);
-        }
-        let _ = stderr.flush();
-        self.active = false;
+        eprintln!();
     }
 
     fn draw(&self) {
-        let stderr = io::stderr();
-        let mut stderr = stderr.lock();
+        let mut stderr = io::stderr().lock();
+        let percent = |total: u64| u128::from(self.done.min(total)) * 100 / u128::from(total);
         if self.terminal {
-            let (state, percentage) = terminal_progress(self.total, self.processed);
-            let _ = write_osc_progress(&mut stderr, state, percentage);
+            let (state, value) = match self.total {
+                None => (4, 0),
+                Some(0) => (1, 0),
+                Some(total) => (1, percent(total)),
+            };
+            let _ = write!(stderr, "\x1b]9;4;{state};{value}\x07");
         }
-        match self.total {
-            Some(0) | None => {
-                let _ = write!(stderr, "\r{}: {} bytes", self.label, self.processed);
-            }
-            Some(total) => {
-                let _ = write!(
-                    stderr,
-                    "\r{}: {}/{} bytes ({:.1}%)",
-                    self.label,
-                    self.processed,
-                    total,
-                    self.processed as f64 * 100.0 / total as f64
-                );
-            }
-        }
+        let _ = match self.total {
+            Some(total) if total > 0 => write!(
+                stderr,
+                "\r{}: {}/{total} bytes ({:.1}%)",
+                self.label,
+                self.done,
+                self.done as f64 * 100.0 / total as f64
+            ),
+            _ => write!(stderr, "\r{}: {} bytes", self.label, self.done),
+        };
         let _ = stderr.flush();
     }
 }
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        if self.active && self.terminal {
-            let stderr = io::stderr();
-            let mut stderr = stderr.lock();
-            let _ = write_osc_progress(&mut stderr, 0, 0);
-            let _ = stderr.flush();
+        if self.terminal {
+            let _ = write!(io::stderr(), "\x1b]9;4;0;0\x07");
         }
     }
-}
-
-fn terminal_progress(total: Option<u64>, processed: u64) -> (u8, u8) {
-    match total {
-        Some(0) => (1, 0),
-        Some(total) => {
-            let percentage = ((processed.min(total) as u128 * 100) / total as u128) as u8;
-            (1, percentage)
-        }
-        None => (4, 0),
-    }
-}
-
-fn write_osc_progress(writer: &mut dyn Write, state: u8, percentage: u8) -> io::Result<()> {
-    write!(writer, "\x1b]9;4;{state};{percentage}\x07")
 }

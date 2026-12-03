@@ -1,4 +1,7 @@
-use std::{io, path::PathBuf};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use openssl::error::ErrorStack;
 use thiserror::Error;
@@ -81,8 +84,17 @@ impl AppError {
             source,
         }
     }
+}
 
-    pub fn crypto(context: &'static str, source: ErrorStack) -> Self {
-        Self::Crypto { context, source }
-    }
+/// `map_err` adapter for I/O failures on `path`.
+pub fn io_error<'a>(
+    action: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> AppError + 'a {
+    move |source| AppError::io(action, path, source)
+}
+
+/// `map_err` adapter for OpenSSL failures while doing `context`.
+pub fn crypto_error(context: &'static str) -> impl Fn(ErrorStack) -> AppError {
+    move |source| AppError::Crypto { context, source }
 }

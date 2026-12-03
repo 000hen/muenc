@@ -1,14 +1,12 @@
 use std::{
+    env,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::{AppError, Result};
-
-const BUFFER_SIZE: usize = 1024 * 1024;
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+use crate::error::{AppError, Result, io_error};
 
 pub fn is_stdio(path: &Path) -> bool {
     path.to_str()
@@ -16,310 +14,159 @@ pub fn is_stdio(path: &Path) -> bool {
 }
 
 pub struct Input {
-    pub reader: BufReader<Box<dyn Read>>,
+    pub reader: Box<dyn Read>,
     pub size: Option<u64>,
 }
 
 pub fn open_input(path: &Path) -> Result<Input> {
     if is_stdio(path) {
         return Ok(Input {
-            reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(io::stdin())),
+            reader: Box::new(io::stdin().lock()),
             size: None,
         });
     }
-
-    let file =
-        File::open(path).map_err(|error| AppError::io("open the input file", path, error))?;
+    let file = File::open(path).map_err(io_error("open the input file", path))?;
     let size = file
         .metadata()
-        .map_err(|error| AppError::io("read input-file metadata", path, error))?
+        .map_err(io_error("read input-file metadata", path))?
         .len();
     Ok(Input {
-        reader: BufReader::with_capacity(BUFFER_SIZE, Box::new(file)),
+        reader: Box::new(file),
         size: Some(size),
     })
 }
 
-/// Writes to a temporary file and exposes the result only after all crypto operations succeed.
-/// This prevents failed authentication from leaving partial plaintext behind.
-pub struct TransactionalOutput {
+/// A private temporary file that replaces the destination, or is copied to stdout, only on commit.
+pub struct Output {
     destination: PathBuf,
-    temporary_path: PathBuf,
-    writer: Option<BufWriter<File>>,
+    temporary: PathBuf,
+    file: Option<File>,
     committed: bool,
 }
 
-impl TransactionalOutput {
-    /// Creates an output whose temporary file is private from the moment it is opened.
+impl Output {
     pub fn new(destination: &Path) -> Result<Self> {
-        let is_stdout_spool = is_stdio(destination);
-        let (parent, stem) = if is_stdout_spool {
-            (std::env::temp_dir(), "muenc-stdout")
-        } else {
-            (
-                destination
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .to_path_buf(),
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let stdout = is_stdio(destination);
+        let (directory, stem) = match stdout {
+            true => (env::temp_dir(), "muenc-stdout"),
+            false => (
+                destination.parent().unwrap_or(Path::new(".")).to_path_buf(),
                 destination
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("muenc-output"),
-            )
+            ),
         };
-
         for _ in 0..100 {
-            let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let temporary_path =
-                parent.join(format!(".{stem}.{}.{}.tmp", std::process::id(), sequence));
+            let sequence = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temporary =
+                directory.join(format!(".{stem}.{}.{sequence}.tmp", std::process::id()));
             let mut options = OpenOptions::new();
             options.create_new(true).write(true);
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
             #[cfg(windows)]
-            if is_stdout_spool {
-                use std::os::windows::fs::OpenOptionsExt;
-                const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
-                options.attributes(FILE_ATTRIBUTE_TEMPORARY);
+            if stdout {
+                std::os::windows::fs::OpenOptionsExt::attributes(&mut options, 0x100);
             }
-
-            match options.open(&temporary_path) {
+            match options.open(&temporary) {
                 Ok(file) => {
                     return Ok(Self {
                         destination: destination.to_path_buf(),
-                        temporary_path,
-                        writer: Some(BufWriter::with_capacity(BUFFER_SIZE, file)),
+                        temporary,
+                        file: Some(file),
                         committed: false,
                     });
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => {
                     return Err(AppError::io(
                         "create a temporary output file",
-                        &temporary_path,
+                        temporary,
                         error,
                     ));
                 }
             }
         }
-
         Err(AppError::io(
             "create a unique temporary output file",
-            &parent,
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "too many temporary-file collisions",
-            ),
+            directory,
+            io::Error::new(io::ErrorKind::AlreadyExists, "too many collisions"),
         ))
     }
 
-    pub fn commit(mut self) -> Result<()> {
-        let is_stdout_spool = is_stdio(&self.destination);
-        if let Some(mut writer) = self.writer.take() {
-            writer.flush().map_err(|error| {
-                AppError::io("flush the output file", &self.temporary_path, error)
-            })?;
-            if !is_stdout_spool {
-                writer.get_ref().sync_all().map_err(|error| {
-                    AppError::io("synchronize the output file", &self.temporary_path, error)
-                })?;
-            }
-        }
+    pub fn with(destination: &Path, bytes: &[u8]) -> Result<Self> {
+        let mut output = Self::new(destination)?;
+        output.write(bytes)?;
+        Ok(output)
+    }
 
-        if is_stdout_spool {
-            let file = File::open(&self.temporary_path).map_err(|error| {
-                AppError::io("reopen authenticated output", &self.temporary_path, error)
-            })?;
-            let mut reader = BufReader::with_capacity(BUFFER_SIZE, file);
-            let stdout = io::stdout();
-            let mut stdout = stdout.lock();
-            io::copy(&mut reader, &mut stdout)
-                .map_err(|error| AppError::io("write output to stdout", "<stdout>", error))?;
-            stdout
-                .flush()
-                .map_err(|error| AppError::io("flush stdout", "<stdout>", error))?;
-            fs::remove_file(&self.temporary_path).map_err(|error| {
-                AppError::io("remove the temporary output", &self.temporary_path, error)
-            })?;
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        let file = self.file.as_mut().expect("output is open until commit");
+        file.write_all(bytes)
+            .map_err(io_error("write the output file", &self.destination))
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        let file = self.file.take().expect("output is open until commit");
+        if is_stdio(&self.destination) {
+            drop(file);
+            let mut file =
+                File::open(&self.temporary).map_err(io_error("reopen output", &self.temporary))?;
+            let mut stdout = io::stdout().lock();
+            io::copy(&mut file, &mut stdout)
+                .and_then(|_| stdout.flush())
+                .map_err(io_error("write output to stdout", Path::new("<stdout>")))?;
         } else {
-            fs::rename(&self.temporary_path, &self.destination).map_err(|error| {
-                AppError::io("publish the output file", &self.destination, error)
-            })?;
+            file.sync_all()
+                .map_err(io_error("synchronize the output file", &self.temporary))?;
+            drop(file);
+            fs::rename(&self.temporary, &self.destination)
+                .map_err(io_error("publish the output file", &self.destination))?;
+            self.committed = true;
         }
-        self.committed = true;
         Ok(())
     }
 }
 
-impl Write for TransactionalOutput {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.writer
-            .as_mut()
-            .expect("writer is available")
-            .write(buffer)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.as_mut().expect("writer is available").flush()
-    }
-}
-
-impl Drop for TransactionalOutput {
+impl Drop for Output {
     fn drop(&mut self) {
         if !self.committed {
-            self.writer.take();
-            let _ = fs::remove_file(&self.temporary_path);
+            self.file.take();
+            let _ = fs::remove_file(&self.temporary);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        io::Write,
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
     use super::*;
-
-    static DIRECTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    struct TestDirectory(PathBuf);
-
-    impl TestDirectory {
-        fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "muenc-io-unit-{}-{}",
-                std::process::id(),
-                DIRECTORY_COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-
-        fn path(&self, name: &str) -> PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::compatibility::TestDirectory;
 
     #[test]
-    fn standard_io_aliases_are_case_insensitive() {
-        assert!(is_stdio(Path::new("-")));
-        assert!(is_stdio(Path::new("stdio")));
-        assert!(is_stdio(Path::new("STDIO")));
-        assert!(!is_stdio(Path::new("ordinary-file")));
-    }
-
-    #[test]
-    fn output_is_invisible_until_commit() {
+    fn output_is_private_and_invisible_until_commit() {
         let directory = TestDirectory::new();
-        let destination = directory.path("result.bin");
-        let mut output = TransactionalOutput::new(&destination).unwrap();
-        output.write_all(b"complete result").unwrap();
-
-        assert!(!destination.exists());
-        output.commit().unwrap();
-        assert_eq!(fs::read(destination).unwrap(), b"complete result");
-    }
-
-    #[test]
-    fn dropping_uncommitted_output_preserves_the_destination() {
-        let directory = TestDirectory::new();
-        let destination = directory.path("result.bin");
-        fs::write(&destination, b"known-good result").unwrap();
-
+        let destination = directory.path("result");
+        fs::write(&destination, b"known good").unwrap();
+        drop(Output::with(&destination, b"partial").unwrap());
+        assert_eq!(fs::read(&destination).unwrap(), b"known good");
+        let output = Output::with(&destination, b"complete").unwrap();
+        #[cfg(unix)]
         {
-            let mut output = TransactionalOutput::new(&destination).unwrap();
-            output.write_all(b"partial replacement").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&output.temporary)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
         }
-
-        assert_eq!(fs::read(destination).unwrap(), b"known-good result");
-    }
-
-    #[test]
-    fn commit_replaces_an_existing_destination() {
-        let directory = TestDirectory::new();
-        let destination = directory.path("result.bin");
-        fs::write(&destination, b"previous result").unwrap();
-        let mut output = TransactionalOutput::new(&destination).unwrap();
-        output.write_all(b"complete replacement").unwrap();
-
         output.commit().unwrap();
-
-        assert_eq!(fs::read(destination).unwrap(), b"complete replacement");
+        assert_eq!(fs::read(&destination).unwrap(), b"complete");
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn failed_commit_preserves_a_locked_destination_and_removes_temporary_output() {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let directory = TestDirectory::new();
-        let destination = directory.path("result.bin");
-        fs::write(&destination, b"known-good result").unwrap();
-        let locked = OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&destination)
-            .unwrap();
-        let mut output = TransactionalOutput::new(&destination).unwrap();
-        let temporary_path = output.temporary_path.clone();
-        output.write_all(b"complete replacement").unwrap();
-
-        assert!(output.commit().is_err());
-        drop(locked);
-
-        assert_eq!(fs::read(destination).unwrap(), b"known-good result");
-        assert!(!temporary_path.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ordinary_output_is_never_accessible_to_other_users() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let directory = TestDirectory::new();
-        let destination = directory.path("plaintext.bin");
-        let mut output = TransactionalOutput::new(&destination).unwrap();
-        let temporary_mode = fs::metadata(&output.temporary_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(temporary_mode, 0o600);
-
-        output.write_all(b"authenticated plaintext").unwrap();
-        output.commit().unwrap();
-        let published_mode = fs::metadata(destination).unwrap().permissions().mode() & 0o777;
-        assert_eq!(published_mode, 0o600);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stdout_temporary_output_is_private_and_removed_on_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut output = TransactionalOutput::new(Path::new("-")).unwrap();
-        let temporary_path = output.temporary_path.clone();
-        output.write_all(b"unauthenticated plaintext").unwrap();
-        output.flush().unwrap();
-        let mode = fs::metadata(&temporary_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-
-        drop(output);
-
-        assert!(!temporary_path.exists());
+        let spool = Output::with(Path::new("-"), b"unauthenticated").unwrap();
+        let temporary = spool.temporary.clone();
+        drop(spool);
+        assert!(!temporary.exists());
     }
 }

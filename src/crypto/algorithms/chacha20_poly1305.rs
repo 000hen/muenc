@@ -1,4 +1,4 @@
-use openssl::symm::Cipher;
+use openssl::cipher::{Cipher, CipherRef};
 
 use super::super::DataCipher;
 
@@ -11,11 +11,7 @@ impl DataCipher for ChaCha20Poly1305 {
         DATA_CIPHER_ID
     }
 
-    fn name(&self) -> &'static str {
-        "ChaCha20-Poly1305"
-    }
-
-    fn openssl_cipher(&self) -> Cipher {
+    fn openssl_cipher(&self) -> &'static CipherRef {
         Cipher::chacha20_poly1305()
     }
 }

@@ -15,9 +15,12 @@ memory and versioned algorithm metadata.
 
 ## Setup
 
-Install Rust with support for edition 2024 and the native C build tools required
-by vendored OpenSSL. On Windows, put a native Windows Perl (such as Strawberry
-Perl) before MSYS Perl in `PATH`.
+Install Rust with support for edition 2024 and OpenSSL 3 development files.
+X25519 + ML-KEM-768 keys need OpenSSL 3.5 or newer at run time.
+
+To build OpenSSL from source instead, enable the `vendored` feature
+(`--features vendored`). This needs the native C build tools; on Windows, put a
+native Windows Perl (such as Strawberry Perl) before MSYS Perl in `PATH`.
 
 ## Installation
 
@@ -85,12 +88,17 @@ Run `muenc --help` or `muenc <subcommand> --help` for all options.
 ## Development
 
 Unit tests live beside their modules; integration tests are in
-`tests/compatibility.rs`.
+`tests/compatibility.rs`, which builds into the binary's tests because the crate
+has no library target. `tests/fixtures` holds files written by earlier
+releases and by `tests/fixtures/generate.py`, an independent implementation of
+the file format. Hybrid tests run only when the linked OpenSSL supports
+ML-KEM-768, so also test with `--features vendored`.
 
 ```powershell
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --features vendored
 ```
 
 ## License

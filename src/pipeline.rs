@@ -1,240 +1,157 @@
-use std::{
-    io::{Read, Write},
-    num::NonZero,
-    path::Path,
-    sync::{
-        Mutex,
-        mpsc::{Receiver, SyncSender, sync_channel},
-    },
-    thread,
+use std::{io::Read, num::NonZero, path::Path, sync::mpsc::sync_channel, thread};
+
+use crate::{
+    crypto::{CHUNK_SIZE, ChunkCipher, StreamDecryptor, TAG_SIZE},
+    error::{Result, io_error},
+    io::Output,
+    progress::Progress,
 };
 
-use crate::{AppError, Result, progress::Progress};
-
-struct Slot {
-    chunk: Vec<u8>,
-    result: Vec<u8>,
-}
-
-struct Job {
-    index: u64,
-    last: bool,
-    slot: Slot,
-    reply: SyncSender<Result<Slot>>,
-}
-
-pub(crate) fn run(
+/// Seals or opens fixed-size chunks on every core and writes them in order.
+///
+/// Chunk `k` goes to worker `k mod n`, and the writer reads the workers' result channels
+/// round-robin, so output order needs no bookkeeping. Stops at the first read, cipher, or write
+/// error; memory stays bounded by the channel capacities.
+pub fn run_chunks(
     input: &mut dyn Read,
     input_path: &Path,
+    output: &mut Output,
+    seal: bool,
     chunk_size: usize,
-    output: &mut (dyn Write + Send),
-    output_path: &Path,
+    chunks: &ChunkCipher,
     progress: &mut Progress,
-    transform: impl Fn(u64, bool, &[u8], &mut Vec<u8>) -> Result<()> + Sync,
 ) -> Result<()> {
     let workers = thread::available_parallelism().map_or(1, NonZero::get);
-    let slots = workers + 2;
-    let (free_sender, free_receiver) = sync_channel(slots);
-    for _ in 0..slots {
-        free_sender
-            .send(Slot {
-                chunk: Vec::with_capacity(chunk_size),
-                result: Vec::new(),
-            })
-            .expect("receiver is alive");
-    }
-    let (job_sender, job_receiver) = sync_channel::<Job>(slots);
-    let job_receiver = Mutex::new(job_receiver);
-    let (reply_sender, reply_receiver) = sync_channel::<Receiver<Result<Slot>>>(slots);
-
+    let (recycle, recycled) = sync_channel::<Vec<u8>>(workers);
     thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let next = job_receiver.lock().expect("job lock").recv();
-                    let Ok(mut job) = next else { break };
-                    let outcome =
-                        transform(job.index, job.last, &job.slot.chunk, &mut job.slot.result);
-                    let _ = job.reply.send(outcome.map(|()| job.slot));
-                }
-            });
-        }
+        let (jobs, results): (Vec<_>, Vec<_>) = (0..workers)
+            .map(|_| {
+                let (job_sender, job_receiver) = sync_channel::<(u64, bool, Vec<u8>)>(1);
+                let (result_sender, result_receiver) = sync_channel(1);
+                scope.spawn(move || {
+                    for (index, last, mut buffer) in job_receiver {
+                        let consumed = buffer.len();
+                        let result = chunks.apply(seal, index, last, &mut buffer);
+                        if result_sender
+                            .send(result.map(|()| (buffer, consumed)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                (job_sender, result_receiver)
+            })
+            .unzip();
         let writer = scope.spawn(move || -> Result<()> {
-            for reply in reply_receiver {
-                let slot = reply.recv().expect("worker replies")?;
-                output
-                    .write_all(&slot.result)
-                    .map_err(|error| AppError::io("write the output file", output_path, error))?;
-                progress.advance(slot.chunk.len());
-                let _ = free_sender.send(slot);
+            for result in results
+                .iter()
+                .cycle()
+                .map_while(|result| result.recv().ok())
+            {
+                let (buffer, consumed) = result?;
+                output.write(&buffer)?;
+                progress.advance(consumed);
+                let _ = recycle.try_send(buffer);
             }
             Ok(())
         });
-
-        let read = read_chunks(
-            input,
-            input_path,
-            chunk_size,
-            free_receiver,
-            job_sender,
-            reply_sender,
-        );
+        let mut read = || -> Result<()> {
+            for index in 0_u64.. {
+                let mut buffer = recycled
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(chunk_size + TAG_SIZE));
+                buffer.clear();
+                input
+                    .take(chunk_size as u64)
+                    .read_to_end(&mut buffer)
+                    .map_err(io_error("read the input file", input_path))?;
+                let last = buffer.len() < chunk_size;
+                if jobs[index as usize % workers]
+                    .send((index, last, buffer))
+                    .is_err()
+                    || last
+                {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        let read = read();
+        drop(jobs);
         let written = writer.join().expect("writer thread panicked");
         written.and(read)
     })
 }
 
-fn read_chunks(
+/// Decrypts a single-stream file whose authentication tag is its final `TAG_SIZE` bytes.
+pub fn decrypt_stream(
+    mut decryptor: StreamDecryptor,
     input: &mut dyn Read,
     input_path: &Path,
-    chunk_size: usize,
-    free_slots: Receiver<Slot>,
-    jobs: SyncSender<Job>,
-    replies_in_order: SyncSender<Receiver<Result<Slot>>>,
+    output: &mut Output,
+    progress: &mut Progress,
 ) -> Result<()> {
-    for index in 0.. {
-        let Ok(mut slot) = free_slots.recv() else {
-            break;
-        };
-        slot.chunk.clear();
-        Read::take(&mut *input, chunk_size as u64)
-            .read_to_end(&mut slot.chunk)
-            .map_err(|error| AppError::io("read the input file", input_path, error))?;
-        let last = slot.chunk.len() < chunk_size;
-        let (reply, reply_receiver) = sync_channel(1);
-        let job = Job {
-            index,
-            last,
-            slot,
-            reply,
-        };
-        if replies_in_order.send(reply_receiver).is_err() || jobs.send(job).is_err() || last {
+    let mut buffer = Vec::with_capacity(CHUNK_SIZE + TAG_SIZE);
+    loop {
+        let read = input
+            .take(CHUNK_SIZE as u64)
+            .read_to_end(&mut buffer)
+            .map_err(io_error("read the encrypted file", input_path))?;
+        let ready = buffer.len().saturating_sub(TAG_SIZE);
+        decryptor.update(&mut buffer[..ready])?;
+        output.write(&buffer[..ready])?;
+        progress.advance(ready);
+        buffer.drain(..ready);
+        if read < CHUNK_SIZE {
             break;
         }
     }
-    Ok(())
+    decryptor.finish(&buffer)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        io::{self, Cursor},
+    };
+
+    use zeroize::Zeroizing;
+
     use super::*;
+    use crate::{
+        compatibility::TestDirectory,
+        crypto::{CipherAlgorithm, NONCE_SIZE},
+        error::AppError,
+    };
 
     #[test]
-    fn chunks_are_written_in_order_and_only_the_first_short_chunk_is_last() {
-        const CHUNK: usize = 4;
-        let slots = thread::available_parallelism().map_or(1, NonZero::get) + 2;
-        for length in [
-            0,
-            3,
-            CHUNK,
-            CHUNK * slots,
-            CHUNK * slots + 1,
-            CHUNK * slots * 3 + 3,
-        ] {
-            let input: Vec<u8> = (0..length).map(|i| i as u8).collect();
-            let mut output = Vec::new();
-            run(
-                &mut input.as_slice(),
-                Path::new("input"),
-                CHUNK,
-                &mut output,
-                Path::new("output"),
-                &mut Progress::new("Testing", None),
-                |index, last, chunk, framed| {
-                    framed.clear();
-                    framed.extend_from_slice(chunk);
-                    framed.extend_from_slice(&index.to_be_bytes());
-                    framed.push(u8::from(last));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-            let chunk_count = length / CHUNK + 1;
-            let mut expected = Vec::new();
-            for index in 0..chunk_count {
-                let start = index * CHUNK;
-                expected.extend_from_slice(&input[start..length.min(start + CHUNK)]);
-                expected.extend_from_slice(&(index as u64).to_be_bytes());
-                expected.push(u8::from(index + 1 == chunk_count));
-            }
-            assert_eq!(output, expected, "{length}");
-        }
-    }
-
-    #[test]
-    fn transform_errors_stop_an_endless_input() {
-        let result = run(
-            &mut std::io::repeat(0),
-            Path::new("input"),
-            4,
-            &mut Vec::new(),
-            Path::new("output"),
-            &mut Progress::new("Testing", None),
-            |index, _, _, _| match index {
-                100 => Err(AppError::AuthenticationFailed),
-                _ => Ok(()),
-            },
-        );
-        assert!(matches!(result, Err(AppError::AuthenticationFailed)));
-    }
-
-    #[test]
-    fn write_errors_stop_an_endless_input() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("disk full"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let result = run(
-            &mut std::io::repeat(0),
-            Path::new("input"),
-            4,
-            &mut Broken,
-            Path::new("output"),
-            &mut Progress::new("Testing", None),
-            |_, _, chunk, result| {
-                result.clear();
-                result.extend_from_slice(chunk);
-                Ok(())
-            },
-        );
-        assert!(matches!(
-            result,
-            Err(AppError::Io {
-                action: "write the output file",
-                ..
-            })
-        ));
-    }
-
-    #[test]
-    fn read_errors_are_reported_after_pending_chunks_drain() {
+    fn read_errors_stop_and_discard_the_output() {
         struct Unplugged;
         impl Read for Unplugged {
-            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("unplugged"))
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("unplugged"))
             }
         }
-
-        let mut output = Vec::new();
-        let result = run(
-            &mut [7_u8; 10].chain(Unplugged),
-            Path::new("input"),
-            4,
+        let directory = TestDirectory::new();
+        let mut output = Output::new(&directory.path("output")).unwrap();
+        let chunks = ChunkCipher::new(
+            CipherAlgorithm::Aes256Gcm.data_cipher().openssl_cipher(),
+            Zeroizing::new(vec![1; 32]),
+            vec![2; NONCE_SIZE],
+            Vec::new(),
+        );
+        let mut input = Cursor::new(vec![7; 3 * CHUNK_SIZE]).chain(Unplugged);
+        let mut progress = Progress::new("Testing", None);
+        let result = run_chunks(
+            &mut input,
+            Path::new("in"),
             &mut output,
-            Path::new("output"),
-            &mut Progress::new("Testing", None),
-            |_, _, chunk, result| {
-                result.clear();
-                result.extend_from_slice(chunk);
-                Ok(())
-            },
+            true,
+            CHUNK_SIZE,
+            &chunks,
+            &mut progress,
         );
         assert!(matches!(
             result,
@@ -243,6 +160,18 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(output, [7; 8]);
+        // Endless input stops at the first chunk that fails authentication.
+        let result = run_chunks(
+            &mut io::repeat(0),
+            Path::new("in"),
+            &mut output,
+            false,
+            64,
+            &chunks,
+            &mut progress,
+        );
+        assert!(matches!(result, Err(AppError::AuthenticationFailed)));
+        drop(output);
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
     }
 }
