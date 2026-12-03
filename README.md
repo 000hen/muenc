@@ -16,7 +16,8 @@ memory and versioned algorithm metadata.
 ## Setup
 
 Install Rust with support for edition 2024 and OpenSSL 3 development files.
-X25519 + ML-KEM-768 keys need OpenSSL 3.5 or newer at run time.
+X25519 + ML-KEM-768 keys, the default key type, need OpenSSL 3.5 or newer at
+run time; older versions report the version mismatch.
 
 To build OpenSSL from source instead, enable the `vendored` feature
 (`--features vendored`). This needs the native C build tools; on Windows, put a
@@ -56,14 +57,14 @@ private key fails, generation attempts to restore the previous public key and
 reports any restoration failure. Updating two key files is not atomic across
 process termination or system failure; back up existing keys before replacing them.
 
-`generate --algorithm` selects the key type: `rsa` (default), `x25519`, or
-`x25519-mlkem768`. The data cipher is chosen when encrypting with
+`generate --algorithm` selects the key type: `x25519-mlkem768` (default),
+`x25519`, or `rsa`. The data cipher is chosen when encrypting with
 `--cipher aes-256-gcm` or `--cipher chacha20-poly1305`; without it, RSA keys use
 AES-256-GCM and the other key types use ChaCha20-Poly1305. Decryption reads the
 key type and cipher from the file header.
 
 ```powershell
-muenc generate --output keys --algorithm x25519-mlkem768
+muenc generate --output keys --algorithm x25519
 muenc encrypt --input plain.txt --key keys/public_key.pem --cipher aes-256-gcm
 ```
 

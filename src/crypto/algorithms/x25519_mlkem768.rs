@@ -23,6 +23,8 @@ const KEY_ESTABLISHMENT_ID: u16 = 3;
 const KEY_NAME: &str = "ML-KEM-768 + X25519";
 const HKDF_SALT: &[u8] = b"MUENC-X25519MLKEM768-HKDF-SHA256-v1";
 const X25519_PUBLIC_KEY_SIZE: usize = 32;
+const MIN_OPENSSL_VERSION: i64 = 0x3050_0000;
+const MIN_OPENSSL_VERSION_NAME: &str = "3.5";
 const KEY_MATERIAL_SIZE: usize = kem::CIPHERTEXT_SIZE + X25519_PUBLIC_KEY_SIZE;
 
 pub struct X25519MlKem768;
@@ -41,6 +43,7 @@ impl KeyEstablishment for X25519MlKem768 {
     }
 
     fn generate_keypair(&self, passphrase: Option<&[u8]>) -> Result<KeyPair> {
+        require_ml_kem_support()?;
         let context = crypto_error("generating the key pair");
         let ml_kem = kem::generate_ml_kem_768().map_err(&context)?;
         let x25519 = PKey::generate_x25519().map_err(&context)?;
@@ -49,6 +52,7 @@ impl KeyEstablishment for X25519MlKem768 {
 
     /// Encapsulates to a hybrid public-key file of exactly two PEM blocks: ML-KEM-768, X25519.
     fn encapsulate(&self, public_key_pem: &[u8]) -> Result<Encapsulation> {
+        require_ml_kem_support()?;
         let [ml_kem, x25519] = pem_blocks(public_key_pem)[..] else {
             return Err(AppError::InvalidPublicKey);
         };
@@ -81,6 +85,7 @@ impl KeyEstablishment for X25519MlKem768 {
         passphrase: Option<&[u8]>,
         key_material: &[u8],
     ) -> Result<Secret> {
+        require_ml_kem_support()?;
         if key_material.len() != KEY_MATERIAL_SIZE {
             return Err(AppError::InvalidFormat(format!(
                 "{KEY_NAME} key-establishment material must be {KEY_MATERIAL_SIZE} bytes"
@@ -111,6 +116,18 @@ impl KeyEstablishment for X25519MlKem768 {
     }
 }
 
+/// Reports an outdated OpenSSL by version instead of as a malformed key or failed operation.
+fn require_ml_kem_support() -> Result<()> {
+    if openssl::version::number() >= MIN_OPENSSL_VERSION {
+        return Ok(());
+    }
+    Err(AppError::OpenSslVersionMismatch {
+        algorithm: KEY_NAME,
+        required: MIN_OPENSSL_VERSION_NAME,
+        found: openssl::version::version(),
+    })
+}
+
 /// HKDF-SHA256 over both shared secrets, bound to the key material and both recipient public keys.
 fn hybrid_data_key<T: HasPublic>(
     ml_kem_secret: &[u8],
@@ -134,6 +151,19 @@ fn hybrid_data_key<T: HasPublic>(
 mod tests {
     use super::{super::x25519::X25519, *};
     use crate::{compatibility::supported, crypto::KeyAlgorithm};
+
+    #[test]
+    fn outdated_openssl_is_reported_by_version() {
+        let result = X25519MlKem768.generate_keypair(None);
+        if supported(KeyAlgorithm::X25519MlKem768) {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(AppError::OpenSslVersionMismatch { .. })
+            ));
+        }
+    }
 
     #[test]
     fn hybrid_private_keys_require_exactly_ml_kem_768_then_x25519() {

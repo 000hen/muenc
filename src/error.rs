@@ -55,6 +55,13 @@ pub enum AppError {
     #[error("the public-key algorithm is not supported")]
     UnsupportedPublicKeyAlgorithm,
 
+    #[error("{algorithm} needs OpenSSL {required} or newer, but this build uses {found}")]
+    OpenSslVersionMismatch {
+        algorithm: &'static str,
+        required: &'static str,
+        found: &'static str,
+    },
+
     #[error(
         "unsupported encryption algorithms (key establishment {key_establishment}, data cipher {data_cipher})"
     )]

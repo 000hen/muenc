@@ -35,7 +35,7 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Key type for the generated key pair; the data cipher is chosen at encryption.
-        #[arg(short, long, value_enum, default_value = "rsa")]
+        #[arg(short, long, value_enum, default_value = "x25519-mlkem768")]
         algorithm: KeyAlgorithm,
         /// Replace an existing public/private key pair.
         #[arg(long)]
@@ -191,7 +191,7 @@ mod tests {
                 Command::Generate { algorithm, .. } => algorithm,
                 _ => unreachable!(),
             };
-        assert_eq!(algorithm(&[]), KeyAlgorithm::Rsa);
+        assert_eq!(algorithm(&[]), KeyAlgorithm::X25519MlKem768);
         for (names, expected) in [
             (["rsa", "rsa-aes-256-gcm"], KeyAlgorithm::Rsa),
             (["x25519", "x25519-chacha20-poly1305"], KeyAlgorithm::X25519),
